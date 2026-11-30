@@ -144,6 +144,7 @@ server.listen(0, async () => {
     const broken = await json('/servers/stage/containers');
     assert.strictEqual(broken.status, 503);
     assert.match(broken.body.error, /^docker inspect output could not be read \(.+; 0 bytes\): permission denied while trying to connect/);
+    assert.strictEqual(require('../services/stack-presence').rowHasContainers(sid, autoRow.id), null, 'a failed poll leaves presence unknown');
 
     // a manual ps that could not open a channel is retried once
     mode.flakyPs = 1;

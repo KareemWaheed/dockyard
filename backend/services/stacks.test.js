@@ -11,7 +11,7 @@ const {
   groupContainers, syncDetectedStacks, resolveStackRef, resolveVersionInfo, composeArgs,
   stackKeyFromLabels, defaultStackName, isMultiFile, labelsMatchDetectedRow,
 } = require('./stacks');
-const { recordOccupied, rowHasContainers } = require('./stack-presence');
+const { recordOccupied, clearOccupied, rowHasContainers } = require('./stack-presence');
 
 const L = {
   files: 'com.docker.compose.project.config_files',
@@ -224,6 +224,8 @@ assert.strictEqual(rowHasContainers(1, 5, 2000), true);
 assert.strictEqual(rowHasContainers(1, 6, 2000), false);
 assert.strictEqual(rowHasContainers(1, 6, 1000 + 3 * 60 * 1000), null, 'stale poll');
 assert.strictEqual(rowHasContainers(2, 6, 2000), null, 'no poll');
+clearOccupied(1);
+assert.strictEqual(rowHasContainers(1, 6, 2000), null, 'a failed poll forgets the last one');
 
 // ── DB: sync + resolve ────────────────────────────────────────────────────
 const db = require('../db');

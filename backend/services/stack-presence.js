@@ -8,6 +8,11 @@ function recordOccupied(serverId, rowIds, now = Date.now()) {
   latest.set(Number(serverId), { at: now, ids: new Set(rowIds.map(Number)) });
 }
 
+// After a failed poll nothing is known about the server's containers.
+function clearOccupied(serverId) {
+  latest.delete(Number(serverId));
+}
+
 // true / false from a poll in the last two minutes, null when there is none.
 function rowHasContainers(serverId, rowId, now = Date.now()) {
   const entry = latest.get(Number(serverId));
@@ -15,4 +20,4 @@ function rowHasContainers(serverId, rowId, now = Date.now()) {
   return entry.ids.has(Number(rowId));
 }
 
-module.exports = { recordOccupied, rowHasContainers };
+module.exports = { recordOccupied, clearOccupied, rowHasContainers };
