@@ -48,7 +48,14 @@ for (const [key, name] of [['on', 'on'], ['yes', 'yes'], ['null', 'null'], ['1',
   assert.throws(() => appendService(`services:\n  ${key}:\n    image: x:1\n`, { name, image: 'y:1' }), /Service .* already exists in this stack/, `existing ${key}`);
 }
 assert.throws(() => appendService('x-base: &b\n  on: {image: a:1}\nservices:\n  <<: *b\n', { name: 'on', image: 'y:1' }), /already exists in this stack/, 'merged on');
-assert.ok(appendService('services:\n  on:\n    image: x:1\n', { name: 'off', image: 'y:1' }), 'another name is fine');
+// Another name is fine: read the way Compose reads it (YAML 1.1), the new key is the string `off`
+// (quoted, so it is not the boolean false) and the existing service is kept.
+const offOut = appendService('services:\n  on:\n    image: x:1\n', { name: 'off', image: 'y:1' });
+const offSvc = read11(offOut).services.off;
+assert.ok(offSvc, `services.off exists in:\n${offOut}`);
+assert.strictEqual(offSvc.image, 'y:1');
+assert.strictEqual(offSvc.container_name, 'off');
+assert.strictEqual(YAML.parse(offOut).services.on.image, 'x:1', 'existing service kept');
 assert.ok(read11(appendService(mergedServices, { name: 'c', image: 'z:1' })).services.c, 'a new name still works next to <<');
 
 // --- `- A` (no `=`) is the entry for A: an inline edit replaces it with A=v, not a duplicate.
