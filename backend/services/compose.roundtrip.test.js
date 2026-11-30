@@ -164,7 +164,9 @@ assert.throws(() => setManagedLabelInCompose(mergedLabels, 'web', false), /alias
 const aliasedLabelItem = 'x-m: &m com.dockyard.managed=true\nservices:\n  web:\n    image: web:1\n    labels:\n      - *m\n';
 assert.throws(() => setManagedLabelInCompose(aliasedLabelItem, 'web', false), /alias or inherited through '<<'/, 'aliased label list item is refused');
 const anchoredImage ='services:\n  a:\n    image: &img repo/app:1 # c\n  b:\n    image: *img\n';
-assert.strictEqual(updateImageInCompose(anchoredImage, 'a', '2'), anchoredImage.replace('app:1', 'app:2'), 'anchor on the image kept');
+assert.throws(() => updateImageInCompose(anchoredImage, 'a', '2'), /image of a is shared through anchor &img with other services; edit it by hand/, 'anchored image used elsewhere is refused');
+const lonelyAnchor = 'services:\n  a:\n    image: &img repo/app:1 # c\n';
+assert.strictEqual(updateImageInCompose(lonelyAnchor, 'a', '2'), lonelyAnchor.replace('app:1', 'app:2'), 'an anchor nothing refers to is edited, anchor kept');
 assert.throws(() => updateImageInCompose(anchoredImage, 'b', '2'), /alias/, 'aliased image is refused');
 assert.throws(() => updateImageInCompose('services:\n  web: [\n', 'web', '2'), /Cannot parse compose file/);
 assert.throws(() => updateImageInCompose(messy, 'missing', '2'), /not found/);

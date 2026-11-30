@@ -122,25 +122,63 @@ function isMergeKey(key) {
   return YAML.isScalar(key) && (key.value === '<<' || (typeof key.value === 'symbol' && key.value.description === '<<'));
 }
 
-function hasMerge(map) {
-  return map.items.some((pair) => isMergeKey(pair.key));
+// The maps a `<<` in `map` merges in: `<<: *a`, `<<: [*a, *b]` or an inline map, and
+// what those maps merge in themselves.
+function mergeSources(doc, map, seen = new Set()) {
+  const sources = [];
+  for (const pair of map.items) {
+    if (!isMergeKey(pair.key)) continue;
+    const values = YAML.isSeq(pair.value) ? pair.value.items : [pair.value];
+    for (const value of values) {
+      const source = YAML.isAlias(value) ? value.resolve(doc) : value;
+      if (!YAML.isMap(source) || seen.has(source)) continue;
+      seen.add(source);
+      sources.push(source, ...mergeSources(doc, source, seen));
+    }
+  }
+  return sources;
+}
+
+// True when `key` reaches `map` through a `<<` merge.
+function inheritsKey(doc, map, key) {
+  return mergeSources(doc, map).some((source) => source.has(key));
+}
+
+// A node carrying an anchor that an alias elsewhere points at is shared: editing it
+// would change every place that uses the alias (or merges it in with `<<`) too.
+function refuseShared(doc, node, what) {
+  if (!node || !node.anchor) return;
+  let shared = false;
+  YAML.visit(doc, {
+    Alias(_key, alias) {
+      if (alias.source === node.anchor && alias.resolve(doc) === node) {
+        shared = true;
+        return YAML.visit.BREAK;
+      }
+      return undefined;
+    },
+  });
+  if (shared) throw new Error(`${what} is shared through anchor &${node.anchor} with other services; edit it by hand`);
 }
 
 function getServiceNode(doc, serviceName) {
   const service = doc.getIn(['services', serviceName], true);
   if (YAML.isAlias(service)) throw new Error(`Service ${serviceName} is a YAML alias; edit the anchored definition instead`);
   if (!YAML.isMap(service)) throw new Error(`Service ${serviceName} not found in compose file`);
+  refuseShared(doc, service, `Service ${serviceName}`);
   return service;
 }
 
-// The service's own `key` node; refuses aliases and keys that would shadow a `<<` merge.
-function getOwnCollection(service, serviceName, key) {
+// The service's own `key` node; refuses aliases, shared anchors and keys that would
+// shadow the same key inherited through a `<<` merge.
+function getOwnCollection(doc, service, serviceName, key) {
   let node = service.get(key, true);
   if (YAML.isScalar(node) && node.value == null) node = null; // `key:` with no value
   if (YAML.isAlias(node)) throw new Error(`${key} of ${serviceName} is a YAML alias; edit the anchored definition instead`);
-  if (node == null && hasMerge(service)) {
-    throw new Error(`${serviceName} inherits settings through '<<'; add ${key} to it by hand`);
+  if (node == null && inheritsKey(doc, service, key)) {
+    throw new Error(`${serviceName} inherits ${key} through '<<'; edit it by hand`);
   }
+  refuseShared(doc, node, `${key} of ${serviceName}`);
   return node;
 }
 
@@ -155,10 +193,11 @@ function refuseAliasedItem(doc, seq, isKeyValue, what) {
   }
 }
 
-// A map entry that is an alias, or a map that merges with '<<', cannot be edited without
-// shadowing or unmasking the anchored definition.
-function refuseAliasedOrMerged(map, key, what) {
-  if (YAML.isAlias(map.get(key, true)) || hasMerge(map)) {
+// A map entry that is an alias, or that the map also inherits through '<<', cannot be
+// edited without shadowing or unmasking the anchored definition. Other keys of a map
+// with a '<<' are the map's own and can be edited.
+function refuseAliasedOrMerged(doc, map, key, what) {
+  if (YAML.isAlias(map.get(key, true)) || inheritsKey(doc, map, key)) {
     throw new Error(`${what} is an alias or inherited through '<<'; edit the anchored definition instead`);
   }
 }
@@ -193,6 +232,8 @@ function updateImageInCompose(composeContent, serviceName, newTag) {
   const service = getServiceNode(doc, serviceName);
   const node = service.get('image', true);
   if (YAML.isAlias(node)) throw new Error(`image of ${serviceName} is a YAML alias; edit the anchored definition instead`);
+  if (node == null && inheritsKey(doc, service, 'image')) throw new Error(`image of ${serviceName} is inherited through '<<'; edit it by hand`);
+  refuseShared(doc, node, `image of ${serviceName}`);
   const currentImage = YAML.isScalar(node) ? node.value : undefined;
   if (typeof currentImage !== 'string') throw new Error(`Cannot parse image line: ${currentImage}`);
   const colonIdx = literalTagColon(currentImage);
@@ -219,13 +260,14 @@ function updateEnvVar(envContent, varName, newValue) {
 function addEnvVarToCompose(composeContent, serviceName, key, value) {
   const doc = parseComposeDoc(composeContent);
   const service = getServiceNode(doc, serviceName);
-  const env = getOwnCollection(service, serviceName, 'environment');
+  const env = getOwnCollection(doc, service, serviceName, 'environment');
   if (env == null) {
     service.set('environment', doc.createNode([`${key}=${value}`]));
   } else if (YAML.isSeq(env)) {
     refuseAliasedItem(doc, env, (v) => v.startsWith(`${key}=`), `${key} in environment of ${serviceName}`);
     const isKey = (item) => YAML.isScalar(item) && typeof item.value === 'string' && item.value.startsWith(`${key}=`);
     const matches = env.items.filter(isKey);
+    for (const m of matches) refuseShared(doc, m, `${key} in environment of ${serviceName}`);
     if (matches.length === 1) return replaceScalar(composeContent, doc, matches[0], `${key}=${value}`, env.flow);
     if (matches.length === 0) {
       env.add(doc.createNode(`${key}=${value}`));
@@ -235,8 +277,9 @@ function addEnvVarToCompose(composeContent, serviceName, key, value) {
       env.items = env.items.filter((item) => !isKey(item) || item === matches[0]);
     }
   } else if (YAML.isMap(env)) {
-    refuseAliasedOrMerged(env, key, `${key} in environment of ${serviceName}`);
+    refuseAliasedOrMerged(doc, env, key, `${key} in environment of ${serviceName}`);
     const node = env.get(key, true);
+    refuseShared(doc, node, `${key} in environment of ${serviceName}`);
     if (YAML.isScalar(node)) return replaceScalar(composeContent, doc, node, value, env.flow);
     env.set(key, value);
   } else {
@@ -271,7 +314,7 @@ function setManagedLabelInCompose(composeContent, serviceName, enabled) {
   const KEY = 'com.dockyard.managed';
   const doc = parseComposeDoc(composeContent);
   const service = getServiceNode(doc, serviceName);
-  const labels = getOwnCollection(service, serviceName, 'labels');
+  const labels = getOwnCollection(doc, service, serviceName, 'labels');
 
   if (labels == null) {
     if (!enabled) return composeContent;
@@ -281,6 +324,7 @@ function setManagedLabelInCompose(composeContent, serviceName, enabled) {
     refuseAliasedItem(doc, labels, isKeyValue, `${KEY} in labels of ${serviceName}`);
     const isKey = (item) => YAML.isScalar(item) && typeof item.value === 'string' && isKeyValue(item.value);
     const matches = labels.items.filter(isKey);
+    for (const m of matches) refuseShared(doc, m, `${KEY} in labels of ${serviceName}`);
     if (enabled) {
       if (matches.length === 0) labels.add(doc.createNode(`${KEY}=true`));
       else if (matches.length === 1) {
@@ -297,7 +341,8 @@ function setManagedLabelInCompose(composeContent, serviceName, enabled) {
       if (labels.items.length === 0) service.delete('labels');
     }
   } else if (YAML.isMap(labels)) {
-    refuseAliasedOrMerged(labels, KEY, `${KEY} in labels of ${serviceName}`);
+    refuseAliasedOrMerged(doc, labels, KEY, `${KEY} in labels of ${serviceName}`);
+    refuseShared(doc, labels.get(KEY, true), `${KEY} in labels of ${serviceName}`);
     if (enabled) {
       const node = labels.get(KEY, true);
       if (YAML.isScalar(node) && String(node.value) === 'true') return composeContent;
