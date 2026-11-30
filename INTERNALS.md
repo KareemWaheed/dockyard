@@ -141,7 +141,7 @@ A container removed between 2 and 3 (e.g. during a recreate) makes `docker inspe
 **Manual stacks** get exactly the containers their `compose ps` lists, merged with the inspect data (a container two manual stacks list shows under both, as before). A manual stack with no containers still shows, empty, so a stack can be registered before it is started.
 
 If a manual stack's `compose ps` fails:
-- the poll gives each `compose ps` 30 seconds (not the 15-minute limit of deploy commands); a timeout is not retried; a channel that could not open (no exit code) is retried once;
+- the poll gives each `compose ps` 30 seconds (not the 15-minute limit of deploy commands); a timeout is not retried; any other failure without an exit code (a channel that could not open, or output that does not parse) is retried once;
 - the error shown is the line that explains it, skipping Compose warnings printed before it;
 - the stack shows that one line, with no containers (the full text goes to the server log, and the first line is kept as the row's `last_error`, shown in Settings, also for a hidden stack); the rest of the dashboard still loads;
 - containers carrying that stack's compose file are left out on that poll (they may be its containers);
