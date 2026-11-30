@@ -15,8 +15,8 @@ function fakeRemote(initial, { failOn = [], failWrite = null, failRestore = fals
     waits.push(opts?.timeoutMs);
     const custom = failOn.find((f) => typeof f === 'object' && cmd.includes(f.match));
     if (custom) throw Object.assign(new Error(custom.message), custom.props);
-    const probe = /^test -e '(.+)'$/.exec(cmd); // readOptionalFile: exit 1 when missing
-    if (probe) { if (probe[1] in files) return ''; throw Object.assign(new Error('Command failed (exit 1): '), { exitCode: 1 }); }
+    const probe = /^if \[ -e '(.+?)' \]; then cat /.exec(cmd); // readOptionalFile: exit 3 when missing
+    if (probe) { if (probe[1] in files) return files[probe[1]]; throw Object.assign(new Error('Command failed (exit 3): '), { exitCode: 3 }); }
     const rm = /^rm -f '(.+)'$/.exec(cmd);
     if (rm) { delete files[rm[1]]; return ''; }
     if (onCheck && cmd.includes('config -q')) onCheck(files);
@@ -45,20 +45,41 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
 
 (async () => {
   // readOptionalFile: missing -> null, other failures are thrown
-  // Missing is decided by `test -e` exiting 1, whatever the (localised) message says.
+  // One command: cat when it exists, exit 3 only when it does not AND its directory exists
+  // and can be entered, exit 4 otherwise. Decided by exit code, whatever the message says.
   const exitWith = (code, text) => async () => { throw Object.assign(new Error(`Command failed (exit ${code}): ${text}`), { exitCode: code }); };
-  const neverRead = async () => { throw new Error('must not read a missing file'); };
   const probes = [];
-  assert.strictEqual(await readOptionalFile({ exec: async (_c, cmd) => { probes.push(cmd); return exitWith(1, '')(); }, readFile: neverRead }, {}, "/x/it's"), null);
-  assert.deepStrictEqual(probes, ["test -e '/x/it'\\''s'"], 'path is shell-quoted');
-  assert.strictEqual(await readOptionalFile({ exec: exitWith(1, 'Datei oder Verzeichnis nicht gefunden'), readFile: neverRead }, {}, '/x'), null);
-  // A "No such file" text with another exit code (or none) is not "missing": it is thrown.
-  await assert.rejects(readOptionalFile({ exec: exitWith(255, 'No such file or directory'), readFile: neverRead }, {}, '/x'), /exit 255/);
-  await assert.rejects(readOptionalFile({ exec: async () => { throw new Error('Timed out'); }, readFile: neverRead }, {}, '/x'), /Timed out/);
-  // Exists but the read fails: thrown, never treated as an empty file.
-  await assert.rejects(readOptionalFile({ exec: async () => '', readFile: async () => { throw new Error('Timed out'); } }, {}, '/x'), /Timed out/);
-  assert.strictEqual(await readOptionalFile({ exec: async () => '', readFile: async () => 'A=1\n' }, {}, '/x'), 'A=1\n');
-  assert.strictEqual(await readOptionalFile({ exec: async () => '', readFile: async () => '' }, {}, '/x'), '', 'an empty file is not a missing file');
+  assert.strictEqual(await readOptionalFile({ exec: async (_c, cmd) => { probes.push(cmd); return exitWith(3, '')(); } }, {}, "/x/it's/.env"), null);
+  assert.deepStrictEqual(probes, ["if [ -e '/x/it'\\''s/.env' ]; then cat '/x/it'\\''s/.env'; elif [ -d '/x/it'\\''s' ] && [ -x '/x/it'\\''s' ]; then exit 3; else exit 4; fi"], 'paths are shell-quoted');
+  assert.strictEqual(await readOptionalFile({ exec: exitWith(3, 'Datei oder Verzeichnis nicht gefunden') }, {}, '/x/.env'), null);
+  // `test -e` also fails for a file in a directory we cannot enter: not "missing", thrown.
+  await assert.rejects(readOptionalFile({ exec: exitWith(4, '') }, {}, '/x/.env'), /Cannot read \/x\/\.env: its directory is missing or not accessible/);
+  await assert.rejects(readOptionalFile({ exec: exitWith(1, 'No such file or directory') }, {}, '/x/.env'), /exit 1/, 'cat failing is thrown');
+  await assert.rejects(readOptionalFile({ exec: exitWith(255, 'No such file or directory') }, {}, '/x/.env'), /exit 255/);
+  await assert.rejects(readOptionalFile({ exec: async () => { throw new Error('Timed out'); } }, {}, '/x/.env'), /Timed out/);
+  assert.strictEqual(await readOptionalFile({ exec: async () => 'A=1\n' }, {}, '/x/.env'), 'A=1\n');
+  assert.strictEqual(await readOptionalFile({ exec: async () => '' }, {}, '/x/.env'), '', 'an empty file is not a missing file');
+
+  // The same command through a real POSIX shell, when one is available.
+  const { spawnSync } = require('child_process');
+  if (spawnSync('sh', ['-c', 'exit 0']).status === 0) {
+    const fs = require('fs');
+    const os = require('os');
+    const dir = fs.mkdtempSync(require('path').join(os.tmpdir(), 'dockyard-optional-')).replace(/\\/g, '/');
+    const shExec = async (_c, cmd) => {
+      const out = spawnSync('sh', ['-c', cmd], { encoding: 'utf8' });
+      if (out.status !== 0) throw Object.assign(new Error(`Command failed (exit ${out.status}): ${out.stderr}`), { exitCode: out.status });
+      return out.stdout;
+    };
+    try {
+      assert.strictEqual(await readOptionalFile({ exec: shExec }, {}, `${dir}/.env`), null, 'missing file in an existing directory');
+      fs.writeFileSync(`${dir}/.env`, 'T=1\n');
+      assert.strictEqual(await readOptionalFile({ exec: shExec }, {}, `${dir}/.env`), 'T=1\n');
+      await assert.rejects(readOptionalFile({ exec: shExec }, {}, `${dir}/nope/.env`), /directory is missing or not accessible/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
 
   // success: write, validate, up — in that order
   let r = fakeRemote({ [STACK]: 'old' });

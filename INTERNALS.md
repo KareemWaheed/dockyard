@@ -221,7 +221,7 @@ docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 
 > **Time limits for the check and `up`:** these run under the server's own `timeout` (GNU coreutils): `timeout --kill-after=30s 60s docker compose ... config -q` and `timeout --kill-after=30s 900s docker compose ... up -d ...`, so the server itself stops a hung command. When that happens (exit 124 or 137) the files are rolled back as for any failed step and the error says "It was stopped on the server after Ns (timeout)". Dockyard waits 60s longer than the server limit; if the server still has not answered, it cannot know whether `up` finished, so it does **not** roll the files back: the error starts "Deploy outcome unknown" and says to check the stack and its files. The stack lock is released either way. A server without the `timeout` command fails these steps with "timeout: command not found" (nothing deployed, files restored).
 
-> **Validate and roll back (Update Tag, Update Env, Managed toggle, Add Service):** after writing, the backend runs `docker compose -f "/path/to/docker-compose.yml" config -q` before `up`. If that check or `up` fails, the files it wrote get their previous content back (a `.env` it created is removed) and the error is returned. A file whose content is no longer what this action wrote (another action changed it meanwhile) is left as is, and the error names it. Only files are rolled back: containers that `up` already recreated before it failed keep the new settings, so check the running stack. A missing `.env` is detected with `test -e` (exit code 1), not from the text of an error message; a `.env` that exists but cannot be read, or a failed check, aborts the action before anything is written.
+> **Validate and roll back (Update Tag, Update Env, Managed toggle, Add Service):** after writing, the backend runs `docker compose -f "/path/to/docker-compose.yml" config -q` before `up`. If that check or `up` fails, the files it wrote get their previous content back (a `.env` it created is removed) and the error is returned. A file whose content is no longer what this action wrote (another action changed it meanwhile) is left as is, and the error names it. Only files are rolled back: containers that `up` already recreated before it failed keep the new settings, so check the running stack. A `.env` counts as missing only when it does not exist and its directory exists and can be entered (decided by an exit code, not the text of an error message); a directory that is missing or not accessible is an error, not a missing file; a `.env` that exists but cannot be read, or a failed check, aborts the action before anything is written.
 
 ---
 
@@ -448,7 +448,7 @@ services:
 
 When the image or an environment entry references `${VAR}` / `$VAR`, the value lives in the `.env` next to the compose file, and the compose file is **not touched**.
 
-1. Check the file exists with `test -e` (missing = it is created), then read it with `cat`
+1. Read it with one command: `cat` when it exists; when it does not and its directory exists and can be entered, it is created; any other case is an error
 2. Find the lines that set the variable (`VAR=`, `export VAR=`, `VAR = `); the last one is the one Compose uses and the one rewritten. If there is none, `VAR=value` is appended
 3. Write the value literally: plain values (`[A-Za-z0-9_./:@,+=%-]`) as is, anything else single-quoted (`VAR='p$ss #1'`); values with a single quote or a backslash are refused
 4. All other lines, comments and blank lines stay as they were; write back via `base64 -d`

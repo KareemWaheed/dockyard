@@ -1,17 +1,23 @@
 const { shellQuote } = require('./shell');
+const path = require('path').posix;
 
 // Reads a file that may not exist yet (e.g. a stack's .env): null when missing.
 // Any other read failure is thrown, so a flaky connection never passes for an
-// empty file that would then be overwritten. Missing is decided by the exit code of
-// `test -e` (1), never by the text of an error message, which depends on the locale.
-async function readOptionalFile({ exec, readFile }, conn, remotePath) {
+// empty file that would then be overwritten. Missing is decided by an exit code, never by
+// the text of an error message (which depends on the locale): 3 only when the file does not
+// exist AND its directory exists and can be searched. `test -e` alone also fails for a file
+// in a directory we cannot enter, which must not pass for "missing".
+const MISSING_EXIT = 3;
+async function readOptionalFile({ exec }, conn, remotePath) {
+  const file = shellQuote(remotePath);
+  const dir = shellQuote(path.dirname(remotePath));
   try {
-    await exec(conn, `test -e ${shellQuote(remotePath)}`);
+    return await exec(conn, `if [ -e ${file} ]; then cat ${file}; elif [ -d ${dir} ] && [ -x ${dir} ]; then exit ${MISSING_EXIT}; else exit 4; fi`);
   } catch (err) {
-    if (err.exitCode === 1) return null;
+    if (err.exitCode === MISSING_EXIT) return null;
+    if (err.exitCode === 4) throw new Error(`Cannot read ${remotePath}: its directory is missing or not accessible`);
     throw err;
   }
-  return readFile(conn, remotePath);
 }
 
 // Writes `files`, checks the stack with `<dc> config -q`, then runs `<dc> up -d <upArgs>`.
