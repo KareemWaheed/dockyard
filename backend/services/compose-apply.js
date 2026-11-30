@@ -28,9 +28,11 @@ async function readOptionalFile({ exec }, conn, remotePath) {
 // content back (or is removed when it did not exist) and the error is thrown.
 // A file whose content is no longer what this call wrote (another action changed it
 // meanwhile) is left as is, so a stale snapshot never erases a later edit.
-// files: [{ path, previous, next, createMode }], previous === null means "did not exist".
+// files: [{ path, previous, next, createMode, ensureMode }], previous === null means "did not exist".
 // createMode (e.g. '600'): a file that did not exist is created with these permissions
 // before its content is written, so a new .env holding secrets is never world-readable.
+// ensureMode: the file, existing or not, is set to these permissions right before its
+// content is written (a check made earlier could be stale by then).
 //
 // Time limits: `config -q` and `up` run under the server's own `timeout` (coreutils), so the
 // server kills them after checkSeconds / upSeconds; exit 124 or 137 means that happened and
@@ -79,8 +81,9 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
     for (const f of files) {
       const entry = { file: f, done: false };
       written.push(entry); // before the write: a failed write may already have truncated the file
-      if (f.previous === null && f.createMode) {
-        await exec(conn, `touch ${shellQuote(f.path)} && chmod ${shellQuote(f.createMode)} ${shellQuote(f.path)}`);
+      const mode = f.ensureMode || (f.previous === null && f.createMode);
+      if (mode) {
+        await exec(conn, `touch ${shellQuote(f.path)} && chmod ${shellQuote(mode)} ${shellQuote(f.path)}`);
       }
       await writeFile(conn, f.path, f.next);
       entry.done = true;

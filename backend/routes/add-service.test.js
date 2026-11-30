@@ -12,7 +12,7 @@ process.env.NOTES_PATH = path.join(tmp, 'notes.json');
 
 // Stub SSH before the route module loads it.
 const STACK = '/srv/app/docker-compose.yml';
-const calls = { exec: [], failOn: null, modes: {}, reads: [] };
+const calls = { exec: [], ops: [], failOn: null, modes: {}, reads: [], dangling: [], workdirs: {} };
 const ENV = '/srv/app/.env';
 const original = '# app stack\nservices:\n  web:\n    image: app:1 # pinned\n';
 const files = { [STACK]: original };
@@ -21,9 +21,15 @@ require.cache[require.resolve('../services/ssh')] = {
     connect: async () => ({}),
     exec: async (_c, cmd) => {
       calls.exec.push(cmd);
+      calls.ops.push(`exec ${cmd}`);
+      // working_dir of a detected project's containers
+      const wd = /^docker ps -a --filter 'label=com\.docker\.compose\.project=(.+?)' --format /.exec(cmd);
+      if (wd) return (calls.workdirs[wd[1]] || []).join('\n');
       const probe = /^if \[ -e '(.+?)' \]; then cat /.exec(cmd); // readOptionalFile: exit 3 when missing
       if (probe) {
         if ((calls.unreadable || []).includes(probe[1])) throw Object.assign(new Error('Command failed (exit 1): cat: Permission denied'), { exitCode: 1 });
+        // a symlink to a missing file: readOptionalFile's exit 5
+        if (calls.dangling.includes(probe[1])) throw Object.assign(new Error('Command failed (exit 5): '), { exitCode: 5 });
         if (probe[1] in files) return files[probe[1]];
         throw Object.assign(new Error('Command failed (exit 3): '), { exitCode: 3 });
       }
@@ -31,7 +37,7 @@ require.cache[require.resolve('../services/ssh')] = {
       const rm = /^rm -f '(.+)'$/.exec(cmd);
       if (rm) delete files[rm[1]];
       const touch = /^touch '(.+?)' && chmod '600' /.exec(cmd);
-      if (touch) { files[touch[1]] = ''; calls.modes[touch[1]] = '600'; }
+      if (touch) { if (!(touch[1] in files)) files[touch[1]] = ''; calls.modes[touch[1]] = '600'; }
       // A symlinked .env: plain stat reports the link (777); -L reports the target, which chmod changes.
       const stat = /^stat (-L )?-c %a '(.+)'$/.exec(cmd);
       if (stat) return `${!stat[1] && calls.symlinks?.includes(stat[2]) ? '777' : calls.modes[stat[2]] || '600'}\n`;
@@ -40,7 +46,7 @@ require.cache[require.resolve('../services/ssh')] = {
       return '';
     },
     readFile: async (_c, p) => { calls.reads.push(p); if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
-    writeFile: async (_c, p, content) => { files[p] = content; },
+    writeFile: async (_c, p, content) => { calls.ops.push(`write ${p}`); files[p] = content; },
   },
 };
 
@@ -179,6 +185,7 @@ server.listen(0, async () => {
     assert.strictEqual(files[ENV], 'IMAGE_HOST=reg\n', 'nothing written when chmod fails');
     assert.strictEqual(files[STACK], composeBefore);
     calls.exec.length = 0;
+    calls.ops.length = 0;
     res = await post(port, secretSvc);
     text = await res.text();
     assert.strictEqual(res.status, 200, text);
@@ -186,6 +193,11 @@ server.listen(0, async () => {
     assert.strictEqual(calls.modes[ENV], '600');
     assert.ok(calls.exec.indexOf(`chmod 600 '${ENV}'`) < calls.exec.findIndex((c) => c.includes('config -q')), 'chmod before the check');
     assert.ok(files[ENV].includes('PAY_API_KEY=k'));
+    // and again right before the .env write itself (an earlier check could be stale by then)
+    const envWrite = calls.ops.indexOf(`write ${ENV}`);
+    assert.ok(envWrite > 0, calls.ops.join('\n'));
+    assert.strictEqual(calls.ops[envWrite - 1], `exec touch '${ENV}' && chmod '600' '${ENV}'`, 'the 600 step immediately precedes the .env write');
+    assert.ok(calls.ops.indexOf(`exec chmod 600 '${ENV}'`) < calls.ops.indexOf(`write ${STACK}`), 'first chmod before anything is written');
     // already private: no chmod, no note
     calls.exec.length = 0;
     res = await post(port, { ...secretSvc, name: 'pay2' });
@@ -249,6 +261,37 @@ server.listen(0, async () => {
     res = await postTo(port, `id:${autoId}`, { name: 'proj-svc', image: 'reg/x:1' });
     assert.strictEqual(res.status, 200, await res.text());
     assert.ok(calls.exec.some((c) => c.includes(`docker compose -p 'app' -f '${STACK}' config -q`)), calls.exec.join('\n'));
+
+    // a detected stack putting something in .env: its containers must run from the compose file's directory
+    const wdSvc = { name: 'wdsvc', image: 'reg/wd', tag: '1' };
+    const beforeWd = { compose: files[STACK], env: files[ENV] };
+    for (const [dirs, re] of [
+      [[], /No container of project app reports its working directory, so Dockyard cannot tell which \.env it reads; nothing was written/],
+      [['/srv/app', '/opt/elsewhere'], /Project app runs from \/opt\/elsewhere, not from \/srv\/app where its compose file is/],
+    ]) {
+      calls.workdirs.app = dirs;
+      for (const dryRun of [true, false]) {
+        res = await postTo(port, `id:${autoId}`, { ...wdSvc, dryRun });
+        assert.strictEqual(res.status, 500);
+        assert.match((await res.json()).error, re);
+      }
+      assert.deepStrictEqual({ compose: files[STACK], env: files[ENV] }, beforeWd, 'nothing written');
+    }
+    calls.workdirs.app = ['/srv/app/', '/srv/app'];
+    res = await postTo(port, `id:${autoId}`, wdSvc);
+    assert.strictEqual(res.status, 200, await res.text());
+    assert.ok(files[ENV].includes('TAG_WDSVC=1'));
+
+    // a .env that is a symlink to a missing file: refused before anything is written
+    calls.dangling = [ENV];
+    calls.ops.length = 0;
+    const beforeDangling = files[STACK];
+    res = await post(port, { name: 'dang', image: 'reg/d', tag: '1' });
+    calls.dangling = [];
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /\.env is a symlink to a missing file; fix or remove it by hand/);
+    assert.strictEqual(files[STACK], beforeDangling);
+    assert.ok(!calls.ops.some((o) => o.startsWith('write ')), 'no write');
 
     // invalid Traefik input is refused before anything is read
     calls.exec.length = 0;

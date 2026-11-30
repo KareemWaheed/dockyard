@@ -34,6 +34,23 @@ function sameDirFiles(server, stack) {
   return [...files];
 }
 
+// Dockyard writes the .env next to the compose file. A detected stack was started by someone
+// else and reads its .env from its project working directory, which can differ (e.g. started
+// with --project-directory): then the new variables would land in a file it does not read.
+// Its containers' working_dir label must equal the compose file's directory; when it cannot
+// be known (no project, no containers), the action is refused.
+async function assertDetectedEnvBesideCompose(conn, stack, composeDir) {
+  if (!stack.auto) return;
+  const refuse = (why) => new Error(`${why}, so Dockyard cannot tell which .env it reads; nothing was written. Keep the values inline (no tag or secret in .env), or add the service by hand`);
+  if (!stack.project) throw refuse('This detected stack has no known compose project');
+  const label = 'com.docker.compose.project.working_dir';
+  const out = await exec(conn, `docker ps -a --filter ${shellQuote(`label=com.docker.compose.project=${stack.project}`)} --format ${shellQuote(`{{index .Labels "${label}"}}`)}`);
+  const dirs = [...new Set(out.split('\n').map((s) => s.trim()).filter(Boolean).map((d) => path.normalize(d).replace(/(.)\/+$/, '$1')))];
+  if (!dirs.length) throw refuse(`No container of project ${stack.project} reports its working directory`);
+  const other = dirs.find((d) => d !== composeDir);
+  if (other) throw refuse(`Project ${stack.project} runs from ${other}, not from ${composeDir} where its compose file is`);
+}
+
 // Secrets must not land in a .env other users can read. Returns null when the existing .env
 // is already private (no group/other bits), else its current mode (e.g. '644'); with
 // `fix`, also runs chmod 600 and throws if that fails (nothing has been written yet).
@@ -96,6 +113,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
     const plan = async () => {
       const composeContent = await readFile(conn, stack.path);
       if (!needsEnvFile(def)) return { composeContent, envContent: null, ...planAddService(composeContent, null, def) };
+      await assertDetectedEnvBesideCompose(conn, stack, path.dirname(path.normalize(stack.path)));
       const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
       // Every compose file of this directory reads the .env: an unreadable one is not guessed at.
       // A file that no longer exists (a stale stack row) reads nothing, so it is skipped.
@@ -125,7 +143,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
       const p = await plan();
       if (tightens(p)) note = modeNote(await privateEnvMode(conn, envPath, true), true);
       const files = [{ path: stack.path, previous: p.composeContent, next: p.compose }];
-      if (p.env !== null) files.push({ path: envPath, previous: p.envContent, next: p.env, createMode: '600' });
+      if (p.env !== null) files.push({ path: envPath, previous: p.envContent, next: p.env, createMode: '600', ensureMode: tightens(p) ? '600' : undefined });
       await applyComposeChange({ conn, exec, readFile, writeFile }, {
         dc, stackPath: stack.path, project: composeProject(stack), files, upArgs: shellQuote(name),
       });
