@@ -74,6 +74,25 @@ function getOwnCollection(service, serviceName, key) {
   return node;
 }
 
+// A list entry that is an alias (`- *x`) pointing at this key's entry cannot be edited in place.
+function refuseAliasedItem(doc, seq, isKeyValue, what) {
+  for (const item of seq.items) {
+    if (!YAML.isAlias(item)) continue;
+    const target = item.resolve(doc);
+    if (YAML.isScalar(target) && typeof target.value === 'string' && isKeyValue(target.value)) {
+      throw new Error(`${what} is an alias or inherited through '<<'; edit the anchored definition instead`);
+    }
+  }
+}
+
+// A map entry that is an alias, or a map that merges with '<<', cannot be edited without
+// shadowing or unmasking the anchored definition.
+function refuseAliasedOrMerged(map, key, what) {
+  if (YAML.isAlias(map.get(key, true)) || map.has('<<')) {
+    throw new Error(`${what} is an alias or inherited through '<<'; edit the anchored definition instead`);
+  }
+}
+
 function plainScalarSafe(value, inFlow) {
   try {
     if (/[\r\n]/.test(value)) return false;
@@ -136,6 +155,7 @@ function addEnvVarToCompose(composeContent, serviceName, key, value) {
   if (env == null) {
     service.set('environment', doc.createNode([`${key}=${value}`]));
   } else if (YAML.isSeq(env)) {
+    refuseAliasedItem(doc, env, (v) => v.startsWith(`${key}=`), `${key} in environment of ${serviceName}`);
     const isKey = (item) => YAML.isScalar(item) && typeof item.value === 'string' && item.value.startsWith(`${key}=`);
     const matches = env.items.filter(isKey);
     if (matches.length === 1) return replaceScalar(composeContent, doc, matches[0], `${key}=${value}`, env.flow);
@@ -147,6 +167,7 @@ function addEnvVarToCompose(composeContent, serviceName, key, value) {
       env.items = env.items.filter((item) => !isKey(item) || item === matches[0]);
     }
   } else if (YAML.isMap(env)) {
+    refuseAliasedOrMerged(env, key, `${key} in environment of ${serviceName}`);
     const node = env.get(key, true);
     if (YAML.isScalar(node)) return replaceScalar(composeContent, doc, node, value, env.flow);
     env.set(key, value);
@@ -188,8 +209,9 @@ function setManagedLabelInCompose(composeContent, serviceName, enabled) {
     if (!enabled) return composeContent;
     service.set('labels', doc.createNode({ [KEY]: 'true' }));
   } else if (YAML.isSeq(labels)) {
-    const isKey = (item) => YAML.isScalar(item) && typeof item.value === 'string'
-      && (item.value === KEY || item.value.startsWith(`${KEY}=`));
+    const isKeyValue = (v) => v === KEY || v.startsWith(`${KEY}=`);
+    refuseAliasedItem(doc, labels, isKeyValue, `${KEY} in labels of ${serviceName}`);
+    const isKey = (item) => YAML.isScalar(item) && typeof item.value === 'string' && isKeyValue(item.value);
     const matches = labels.items.filter(isKey);
     if (enabled) {
       if (matches.length === 0) labels.add(doc.createNode(`${KEY}=true`));
@@ -202,6 +224,7 @@ function setManagedLabelInCompose(composeContent, serviceName, enabled) {
       if (labels.items.length === 0) service.delete('labels');
     }
   } else if (YAML.isMap(labels)) {
+    refuseAliasedOrMerged(labels, KEY, `${KEY} in labels of ${serviceName}`);
     if (enabled) {
       const node = labels.get(KEY, true);
       if (YAML.isScalar(node) && String(node.value) === 'true') return composeContent;
