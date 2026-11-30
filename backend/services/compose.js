@@ -403,7 +403,8 @@ function readEnvVar(envContent, name) {
   if (!matches.length) return null;
   const last = matches[matches.length - 1];
   const raw = last[0].slice(last[1].length).trimEnd();
-  const quoted = /^(['"])(.*)\1$/.exec(raw);
+  // A quoted value, optionally followed by a comment: `TAG='1.2' # pinned` -> 1.2.
+  const quoted = /^(['"])(.*?)\1(?:[ \t]+#.*)?$/.exec(raw);
   if (quoted) return quoted[2];
   return raw.split(/[ \t]#/)[0].trimEnd();
 }

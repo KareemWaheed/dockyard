@@ -58,6 +58,11 @@ assert.strictEqual(updateEnvVar('A=1\r\nT=1\r\n', 'T', '9'), 'A=1\r\nT=9\r\n', '
 assert.strictEqual(readEnvVar('T=1\nexport T = "2"\n', 'T'), '2');
 assert.strictEqual(readEnvVar('T=prod-1 # pinned\n', 'T'), 'prod-1');
 assert.strictEqual(readEnvVar('X=1\n', 'T'), null);
+// A quoted value followed by a comment gives the unquoted value (shown as the old tag in history).
+assert.strictEqual(readEnvVar("TAG='1.2' # pinned\n", 'TAG'), '1.2');
+assert.strictEqual(readEnvVar('TAG="1.2" #x\n', 'TAG'), '1.2');
+assert.strictEqual(readEnvVar("TAG='a # b'\n", 'TAG'), 'a # b', 'a # inside the quotes is part of the value');
+assert.strictEqual(readEnvVar("PW='p$ss #x' # note\n", 'PW'), 'p$ss #x');
 // A quoted value continuing on the next lines is refused rather than half-replaced.
 for (const env of ['T="line one\nline two"\n', "A=1\nT='a\nb'\nB=2\n", 'export T="x\\"\ny"\n']) {
   assert.throws(() => updateEnvVar(env, 'T', '9'), /^Error: T spans several lines in \.env; edit it by hand$/);
