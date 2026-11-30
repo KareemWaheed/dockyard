@@ -41,11 +41,20 @@ for (const [label, edit] of Object.entries(edits)) {
   assert.match(out, /^ {6}- 8080:80\n {6}- 1:20$/m, `${label}: ports kept as written`);
 }
 
+// Numbers, dates, booleans and nulls are written back with their own text on a structural
+// rewrite: re-formatting could lose precision that the parsed-value check cannot see.
+for (const v of ['12345678901234567890', '2001-12-14t21:59:43.10-05:00', '1e400', '0.1000000000000000055511151231257827', '0x1F', '1_000', '.5', '1.10', '-.inf', 'NULL', 'On', '~']) {
+  const src = `services:\n  web:\n    environment:\n      ID: ${v}\n`;
+  assert.strictEqual(addEnvVarToCompose(src, 'web', 'B', 'x'), `${src}      B: x\n`, `${v} kept as written`);
+}
+
 // A value that YAML 1.1 reads as a boolean or octal is quoted when written plain.
 const yesOut = addEnvVarToCompose('services:\n  web:\n    environment:\n      A: x\n', 'web', 'A', 'yes');
 assert.strictEqual(read11(yesOut).services.web.environment.A, 'yes', 'yes written as a string');
 const octOut = addEnvVarToCompose('services:\n  web:\n    environment:\n      A: x\n', 'web', 'A', '0755');
 assert.strictEqual(read11(octOut).services.web.environment.A, '0755', '0755 written as a string');
+// go-yaml v3 also reads 0o17 as a number (YAML 1.2 rules): quoted too.
+assert.match(addEnvVarToCompose('services:\n  web:\n    environment:\n      A: x\n', 'web', 'A', '0o17'), /A: "0o17"/);
 
 // If writing the document back would change anything but the edit, nothing is returned.
 // Simulate the YAML 1.2 bug (0440 written as 440) by tampering with the serialiser.

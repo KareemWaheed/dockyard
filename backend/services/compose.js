@@ -109,7 +109,41 @@ function stringifyEnvFile(vars) {
 // write it back that way. go-yaml has no 1.1 sexagesimal numbers though (`- 8080:80` stays
 // a string), so those tags are left out: the `yaml` package would otherwise rewrite
 // `1:20` as `01:20`.
-const YAML_OPTIONS = { version: '1.1', customTags: (tags) => tags.filter((t) => t.format !== 'TIME') };
+//
+// Numbers, booleans, nulls and dates read from the file are written back with their own
+// text when it still means the same value: re-formatting them could change what Compose
+// reads (`12345678901234567890` -> `12345678901234567000`, a timestamp -> ISO form,
+// `1e400` -> `.inf`), and the read-back check below compares parsed values, which would
+// not notice that precision loss.
+function sameScalarValue(a, b) {
+  if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+  return Object.is(a, b);
+}
+function keepSourceText(tag, allTags) {
+  if (!tag.test || !tag.stringify || tag.tag === 'tag:yaml.org,2002:str') return tag;
+  return {
+    ...tag,
+    stringify(item, ctx, onComment, onChompKeep) {
+      const src = item.source;
+      // The tag that parsed the text may differ from the one picked to write it (float vs .inf).
+      for (const t of typeof src === 'string' ? allTags : []) {
+        if (!t.test || t.tag !== tag.tag || !t.test.test(src)) continue;
+        let parsed;
+        try { parsed = t.resolve(src, () => {}, ctx.options || {}); } catch { parsed = undefined; }
+        if (YAML.isScalar(parsed)) parsed = parsed.value; // some float tags return a node
+        if (sameScalarValue(parsed, item.value)) return src;
+      }
+      return tag.stringify(item, ctx, onComment, onChompKeep);
+    },
+  };
+}
+const YAML_OPTIONS = {
+  version: '1.1',
+  customTags: (tags) => {
+    const kept = tags.filter((t) => t.format !== 'TIME');
+    return kept.map((t) => keepSourceText(t, kept));
+  },
+};
 
 function parseComposeDoc(content) {
   const doc = YAML.parseDocument(content, YAML_OPTIONS);
@@ -234,8 +268,12 @@ function refuseAliasedOrMerged(doc, map, key, what) {
 function plainScalarSafe(value, inFlow) {
   try {
     if (/[\r\n]/.test(value)) return false;
-    if (YAML.parse(`k: ${value}`, YAML_OPTIONS)?.k !== value) return false;
-    return !inFlow || YAML.parse(`[${value}]`, YAML_OPTIONS)?.[0] === value;
+    // A string under both YAML 1.1 (Compose) and 1.2 rules, e.g. not `yes`, `0755` or `0o17`.
+    for (const opts of [YAML_OPTIONS, {}]) {
+      if (YAML.parse(`k: ${value}`, opts)?.k !== value) return false;
+      if (inFlow && YAML.parse(`[${value}]`, opts)?.[0] !== value) return false;
+    }
+    return true;
   } catch {
     return false;
   }
