@@ -29,7 +29,11 @@ export default function EnvPage() {
   const activeName = open?.env === env ? open.container : null;
   const onOpen = (name) => openDrawer(env, name, 'deploy');
   const [selected, setSelected] = useState(() => new Set());
-  const [addTo, setAddTo] = useState(null); // position in q.data.stacks
+  // Path of the stack the Add service dialog is for: the list can change between polls
+  // (detected stacks come and go), so a position in it could point at another stack.
+  const [addTo, setAddTo] = useState(null);
+  const addStackIdx = q.data?.stacks?.findIndex((s) => s.path === addTo) ?? -1;
+  const addStack = addStackIdx === -1 ? null : q.data.stacks[addStackIdx];
   useEffect(() => setSelected(new Set()), [env]);
   const toggleSelect = (name) => setSelected((s) => { const n = new Set(s); n.has(name) ? n.delete(name) : n.add(name); return n; });
   const selectedContainers = flattenEnv(q.data).filter((c) => c.managed && !c.standalone && selected.has(c.name));
@@ -68,7 +72,7 @@ export default function EnvPage() {
             {[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-7 w-full" />)}
           </div>
         )}
-        {q.data?.stacks?.map((stack, idx) => (
+        {q.data?.stacks?.map((stack) => (
           <StackTable
             key={stack.path}
             env={env}
@@ -81,7 +85,7 @@ export default function EnvPage() {
             selected={selected}
             onToggleSelect={toggleSelect}
             headerRight={canAddService(stack) &&
-              <Button size="sm" variant="ghost" aria-label={`Add service to ${stack.name}`} onClick={() => setAddTo(idx)}>
+              <Button size="sm" variant="ghost" aria-label={`Add service to ${stack.name}`} onClick={() => setAddTo(stack.path)}>
                 <Plus className="size-3.5" /> Add service
               </Button>
             }
@@ -99,13 +103,13 @@ export default function EnvPage() {
         )}
       </div>
       {selectedContainers.length > 0 && <BulkBar env={env} containers={selectedContainers} onClear={() => setSelected(new Set())} />}
-      {addTo !== null && q.data?.stacks?.[addTo] && (
+      {addStack && (
         <AddServiceDialog
           env={env}
           /* the stack's row index on the server (what add-service addresses), not its place on screen */
-          stackIdx={q.data.stacks[addTo].index ?? addTo}
-          stackName={q.data.stacks[addTo].name}
-          existing={q.data.stacks[addTo].containers}
+          stackIdx={addStack.index ?? addStackIdx}
+          stackName={addStack.name}
+          existing={addStack.containers}
           open
           onOpenChange={(o) => !o && setAddTo(null)}
         />

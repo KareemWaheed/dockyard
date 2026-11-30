@@ -33,4 +33,22 @@ describe('detected stacks', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
     await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 2, expect.objectContaining({ name: 'cache' })));
   });
+
+  it('keeps the dialog on its stack when a poll adds a stack above it', async () => {
+    const { queryClient } = renderApp('/env/stage');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Add service to beta' }));
+    const first = await api.fetchContainers.mock.results[0].value;
+    api.fetchContainers.mockResolvedValue({
+      ...first,
+      stacks: [{ id: 5, index: 4, name: 'edge', path: '/s/edge/dc.yml', auto: true, containers: [c('proxy', '/s/edge/dc.yml', 'edge')] }, ...first.stacks],
+    });
+    await queryClient.refetchQueries();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Add service to edge', hidden: true })).toBeInTheDocument());
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText('Service name'), 'cache');
+    await user.type(within(dialog).getByLabelText('Image'), 'redis:7');
+    await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
+    await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 2, expect.objectContaining({ name: 'cache' })));
+  });
 });
