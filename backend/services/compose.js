@@ -4,9 +4,12 @@ function detectMode(imageLine) {
   return /\$\{[^}]+\}/.test(imageLine) ? 'env' : 'compose';
 }
 
+// ${VAR}, ${VAR:-default}, ${VAR-default}, ${VAR:?err}, ${VAR?err}, ${VAR:+alt}, ${VAR+alt}
+const VAR_REF_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-?+][^}]*)?\}/g;
+
 function extractVarName(imageLine) {
-  // Extract all ${VAR} references, return the last one (typically the tag variable)
-  const matches = [...imageLine.matchAll(/\$\{([^}]+)\}/g)];
+  // Extract all ${VAR} references, return the last one's name (typically the tag variable)
+  const matches = [...String(imageLine).matchAll(VAR_REF_RE)];
   if (!matches.length) return null;
   return matches[matches.length - 1][1];
 }
@@ -187,6 +190,7 @@ module.exports = {
   stringifyEnvFile,
   updateImageInCompose,
   updateEnvVar,
+  escapeRegExp,
   addEnvVarToCompose,
   getServiceLabel,
   setManagedLabelInCompose,

@@ -1,7 +1,7 @@
 const router = require('express').Router();
 const db = require('../db');
 const { connect, exec, readFile, writeFile } = require('../services/ssh');
-const { detectMode, extractVarName, updateImageInCompose, updateEnvVar, addEnvVarToCompose, setManagedLabelInCompose, validateEnvChanges, applyEnvChanges } = require('../services/compose');
+const { detectMode, extractVarName, updateImageInCompose, updateEnvVar, escapeRegExp, addEnvVarToCompose, setManagedLabelInCompose, validateEnvChanges, applyEnvChanges } = require('../services/compose');
 const { parseVersionInfo } = require('../services/docker');
 const { setNote } = require('../notes');
 const { getNote } = require('../notes');
@@ -210,9 +210,10 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
     let oldTag = null;
     if (mode === 'env') {
       const varName = extractVarName(imageLine);
+      if (!varName) throw new Error(`Cannot find a variable name in image: ${imageLine}`);
       const envPath = path.join(path.dirname(stackPath), '.env');
       const envContent = await readFile(conn, envPath).catch(() => '');
-      oldTag = (envContent.match(new RegExp(`^${varName}=(.+)$`, 'm')) || [])[1]?.trimEnd() ?? null;
+      oldTag = (envContent.match(new RegExp(`^${escapeRegExp(varName)}=(.+)$`, 'm')) || [])[1]?.trimEnd() ?? null;
       const updated = updateEnvVar(envContent, varName, newTag);
       await writeFile(conn, envPath, updated);
     } else {

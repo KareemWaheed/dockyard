@@ -56,6 +56,21 @@ server.listen(0, async () => {
     assert.strictEqual(r.status, 200, await r.text());
     assert.deepStrictEqual(calls.writes, ['/srv/app/docker-compose.yml']);
 
+    // env mode: ${VAR:-default}, ${VAR-default}, ${VAR:?err}, ${VAR?err} write only VAR into .env
+    for (const ref of ['${TAG:-latest}', '${TAG-latest}', '${TAG:?missing}', '${TAG?missing}']) {
+      const compose = `services:\n  web:\n    image: app:${ref}\n`;
+      files['/srv/app/docker-compose.yml'] = compose;
+      files['/srv/app/.env'] = 'TAG=1.0\nOTHER=keep\n';
+      calls.exec.length = 0; calls.writes.length = 0;
+      const re = await post(port, { ...base, newTag: '2.0' });
+      assert.strictEqual(re.status, 200, `${ref}: ${await re.text()}`);
+      assert.deepStrictEqual(calls.writes, ['/srv/app/.env'], `${ref}: only .env written`);
+      assert.strictEqual(files['/srv/app/.env'], 'TAG=2.0\nOTHER=keep\n', `${ref}: TAG updated, nothing else`);
+      assert.strictEqual(files['/srv/app/docker-compose.yml'], compose, `${ref}: compose untouched`);
+    }
+    const hist = db.prepare("SELECT old_tag FROM deploy_history WHERE action = 'update-tag' ORDER BY id DESC LIMIT 1").get();
+    assert.strictEqual(hist.old_tag, '1.0', 'old tag read from .env');
+
     console.log('update-tag route tests passed');
   } catch (err) {
     console.error(err);
