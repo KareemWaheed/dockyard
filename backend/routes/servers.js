@@ -13,11 +13,24 @@ const { rejectDisabledEnv } = require('../services/server-enabled');
 
 router.param('env', rejectDisabledEnv);
 
-// Runs fn over items, at most `limit` at a time (one SSH connection, a few channels).
-async function eachLimited(items, limit, fn) {
-  let next = 0;
-  const worker = async () => { while (next < items.length) await fn(items[next++]); };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+const firstLine = (text) => String(text || '').trim().split('\n')[0];
+
+// One manual stack's `compose ps` (as before stack detection). A failure without an exit code
+// (channel could not open, timeout) is retried once. Returns { list } or
+// { error, exitCode }: `error` is the first line only (the full text goes to the server log).
+async function manualPs(conn, dc, row) {
+  const cmd = `${dc} -f ${shellQuote(row.path)} ps --all --format json`;
+  let err;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return { list: parseComposePs(await exec(conn, cmd)) };
+    } catch (e) {
+      err = e;
+      if (e.exitCode != null) break;
+    }
+  }
+  console.error(`compose ps failed for stack ${row.id} (${row.path}):`, err.message);
+  return { error: firstLine(err.message), exitCode: err.exitCode ?? null };
 }
 
 // Every container on the host, inspected in one call. A container that went away after `ps`
@@ -39,8 +52,9 @@ async function listContainers(conn) {
     }
     try {
       return Object.entries(parseBatchInspect(out)).map(([name, info]) => ({ name, ...info }));
-    } catch {
-      throw new Error(`docker inspect output could not be read${stderr ? `: ${stderr}` : ` (${out.trim().slice(0, 200) || 'empty'})`}`);
+    } catch (parseErr) {
+      // Never the output itself: inspect data holds env vars and args (credentials).
+      throw new Error(`docker inspect output could not be read (${parseErr.message}; ${out.length} bytes)${stderr ? `: ${firstLine(stderr)}` : ''}`);
     }
   };
   try {
@@ -78,16 +92,16 @@ router.get('/:env/containers', async (req, res) => {
     const conn = await connect(env, serverCfg);
     const dc = composeCmd(server);
     // Manual rows work as they always have: their containers are what `compose ps` lists.
-    // A failed ps is shown on that stack (and keeps its containers from being detected).
+    // A failed ps is shown on that stack and kept as the row's last_error (shown in Settings,
+    // also for hidden rows). ssh.exec limits how many run at once on the connection.
     const manualRows = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? AND auto = 0').all(server.id);
     const manual = new Map();
-    await eachLimited(manualRows, 4, async (row) => {
-      try {
-        manual.set(row.id, { list: parseComposePs(await exec(conn, `${dc} -f ${shellQuote(row.path)} ps --all --format json`)) });
-      } catch (err) {
-        manual.set(row.id, { error: err.message });
-      }
-    });
+    await Promise.all(manualRows.map(async (row) => manual.set(row.id, await manualPs(conn, dc, row))));
+    const setError = db.prepare('UPDATE compose_stacks SET last_error = ? WHERE id = ?');
+    for (const row of manualRows) {
+      const error = manual.get(row.id).error || null;
+      if (error !== (row.last_error ?? null)) setError.run(error, row.id);
+    }
 
     // Every other container: one `docker ps -a` + one batch inspect for the whole host, grouped
     // into detected stacks by their compose labels (services/stacks.js).

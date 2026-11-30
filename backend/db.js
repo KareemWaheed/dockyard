@@ -262,6 +262,11 @@ try {
 try {
   db.exec("ALTER TABLE compose_stacks ADD COLUMN project TEXT");
 } catch {}
+// First line of the last poll's `compose ps` error for a manual stack (null when it worked),
+// so Settings can show it even for a hidden stack.
+try {
+  db.exec("ALTER TABLE compose_stacks ADD COLUMN last_error TEXT");
+} catch {}
 
 // Ensure projects have params arrays (migration for pre-params configs)
 try {
