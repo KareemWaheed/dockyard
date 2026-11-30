@@ -22,7 +22,11 @@ require.cache[require.resolve('../services/ssh')] = {
     exec: async (_c, cmd) => {
       calls.exec.push(cmd);
       const probe = /^if \[ -e '(.+?)' \]; then cat /.exec(cmd); // readOptionalFile: exit 3 when missing
-      if (probe) { if (probe[1] in files) return files[probe[1]]; throw Object.assign(new Error('Command failed (exit 3): '), { exitCode: 3 }); }
+      if (probe) {
+        if ((calls.unreadable || []).includes(probe[1])) throw Object.assign(new Error('Command failed (exit 1): cat: Permission denied'), { exitCode: 1 });
+        if (probe[1] in files) return files[probe[1]];
+        throw Object.assign(new Error('Command failed (exit 3): '), { exitCode: 3 });
+      }
       if (calls.failOn && cmd.includes(calls.failOn)) throw new Error(`Command failed (exit 1): ${calls.failOn.trim()} broke`);
       const rm = /^rm -f '(.+)'$/.exec(cmd);
       if (rm) delete files[rm[1]];
@@ -201,9 +205,16 @@ server.listen(0, async () => {
     db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Admin', ?)").run(sid, ADMIN);
     db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Elsewhere', '/srv/other/docker-compose.yml')").run(sid);
     const beforeSiblings = files[STACK];
+    // a sibling row whose file no longer exists (stale row) reads nothing: skipped, not a blocker
+    res = await post(port, { name: 'adm', image: 'reg/adm', tag: '1', dryRun: true });
+    assert.strictEqual(res.status, 200, 'a missing sibling file does not block Add Service');
+    // a sibling that exists but cannot be read is refused
+    files[ADMIN] = 'services: {}\n';
+    calls.unreadable = [ADMIN];
     res = await post(port, { name: 'adm', image: 'reg/adm', tag: '1', dryRun: true });
     assert.strictEqual(res.status, 500);
     assert.match((await res.json()).error, /Cannot read \/srv\/app\/docker-compose\.admin\.yml, which shares this stack's \.env, so nothing was written/);
+    calls.unreadable = [];
     files[ADMIN] = 'services:\n  admin:\n    image: reg/admin:${TAG_ADM}\n';
     res = await post(port, { name: 'adm', image: 'reg/adm', tag: '1' });
     assert.strictEqual(res.status, 500);
@@ -222,8 +233,11 @@ server.listen(0, async () => {
     files[EXTRA] = 'services:\n  extra:\n    image: r:1\n';
     files[BASE] = 'services:\n  base:\n    image: r:${TAG_LIB}\n';
     calls.reads.length = 0;
+    calls.exec.length = 0;
     res = await post(port, { name: 'lib', image: 'reg/lib', tag: '1', dryRun: true });
-    const reads = calls.reads;
+    // the stack's own file goes through readFile; siblings through readOptionalFile's probe
+    const probed = calls.exec.map((c) => (/^if \[ -e '(.+?)' \]; then cat /.exec(c) || [])[1]).filter(Boolean);
+    const reads = [...calls.reads, ...probed];
     assert.strictEqual(res.status, 500);
     assert.match((await res.json()).error, /TAG_LIB is already used by service base of \/srv\/lib\/base\.yml/, 'the multi-file row is read whole');
     assert.deepStrictEqual(reads.filter((p) => p === STACK).length, 1, 'own file read once, not again as a detected sibling');

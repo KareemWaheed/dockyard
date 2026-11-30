@@ -98,13 +98,16 @@ router.post('/:env/:stackIdx', async (req, res) => {
       if (!needsEnvFile(def)) return { composeContent, envContent: null, ...planAddService(composeContent, null, def) };
       const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
       // Every compose file of this directory reads the .env: an unreadable one is not guessed at.
+      // A file that no longer exists (a stale stack row) reads nothing, so it is skipped.
       const siblings = [];
       for (const file of sameDirFiles(server, stack)) {
+        let content;
         try {
-          siblings.push({ path: file, content: await readFile(conn, file) });
+          content = await readOptionalFile({ exec, readFile }, conn, file);
         } catch (err) {
           throw new Error(`Cannot read ${file}, which shares this stack's .env, so nothing was written: ${err.message}`);
         }
+        if (content !== null) siblings.push({ path: file, content });
       }
       const composeDir = path.dirname(path.normalize(stack.path));
       return { composeContent, envContent, ...planAddService(composeContent, envContent, def, { composeDir, siblings }) };
