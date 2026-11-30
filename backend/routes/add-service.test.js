@@ -27,6 +27,7 @@ require.cache[require.resolve('../services/ssh')] = {
       if (wd) return (calls.workdirs[wd[1]] || []).join('\n');
       const probe = /^if \[ -e '(.+?)' \]; then cat /.exec(cmd); // readOptionalFile: exit 3 when missing
       if (probe) {
+        if (calls.beforeProbe) calls.beforeProbe(probe[1]);
         if ((calls.unreadable || []).includes(probe[1])) throw Object.assign(new Error('Command failed (exit 1): cat: Permission denied'), { exitCode: 1 });
         // a symlink to a missing file: readOptionalFile's exit 5
         if (calls.dangling.includes(probe[1])) throw Object.assign(new Error('Command failed (exit 5): '), { exitCode: 5 });
@@ -45,7 +46,7 @@ require.cache[require.resolve('../services/ssh')] = {
       if (chmod) { if (calls.chmodFails) throw new Error('Command failed (exit 1): chmod: Operation not permitted'); calls.modes[chmod[1]] = '600'; }
       return '';
     },
-    readFile: async (_c, p) => { calls.reads.push(p); if (calls.onRead) calls.onRead(p); if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
+    readFile: async (_c, p) => { calls.reads.push(p); calls.ops.push(`read ${p}`); if (calls.onRead) calls.onRead(p); if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
     writeFile: async (_c, p, content) => { calls.ops.push(`write ${p}`); files[p] = content; },
   },
 };
@@ -174,7 +175,7 @@ server.listen(0, async () => {
     files[ENV] = 'IMAGE_HOST=reg\n';
     calls.modes[ENV] = '644';
     res = await post(port, { ...secretSvc, dryRun: true });
-    assert.strictEqual((await res.json()).preview.note, '.env was mode 644; it will be set to 600 because it now holds secrets');
+    assert.strictEqual((await res.json()).preview.note, '.env was mode 644; it will be set to 600 because it now holds secrets.');
     assert.strictEqual(calls.modes[ENV], '644', 'dry run changes no permissions');
     calls.chmodFails = true;
     const composeBefore = files[STACK];
@@ -189,7 +190,7 @@ server.listen(0, async () => {
     res = await post(port, secretSvc);
     text = await res.text();
     assert.strictEqual(res.status, 200, text);
-    assert.strictEqual(JSON.parse(text).note, '.env was mode 644; it was set to 600 because it now holds secrets');
+    assert.strictEqual(JSON.parse(text).note, '.env was mode 644; it was set to 600 because it now holds secrets.');
     assert.strictEqual(calls.modes[ENV], '600');
     assert.ok(calls.exec.indexOf(`chmod 600 '${ENV}'`) < calls.exec.findIndex((c) => c.includes('config -q')), 'chmod before the check');
     assert.ok(files[ENV].includes('PAY_API_KEY=k'));
@@ -211,6 +212,37 @@ server.listen(0, async () => {
     assert.ok(calls.exec.includes(`stat -L -c %a '${ENV}'`));
     assert.ok(!calls.exec.some((c) => c.startsWith('chmod')));
     calls.symlinks = [];
+    // the chmod runs only after the last changed-files check; if the write is then rolled back,
+    // the content is restored but the 600 stays, and the error says so
+    files[ENV] = 'IMAGE_HOST=reg\n';
+    calls.modes[ENV] = '644';
+    calls.ops.length = 0;
+    calls.failOn = 'config -q';
+    res = await post(port, { ...secretSvc, name: 'pay4' });
+    calls.failOn = null;
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /previous files were restored.*\/srv\/app\/\.env was set from mode 644 to 600 before the write and stays 600\./);
+    assert.strictEqual(files[ENV], 'IMAGE_HOST=reg\n', 'content rolled back');
+    assert.strictEqual(calls.modes[ENV], '600', 'mode not rolled back');
+    const lastComposeRead = calls.ops.lastIndexOf(`read ${STACK}`);
+    assert.ok(calls.ops.indexOf(`exec chmod 600 '${ENV}'`) > lastComposeRead && lastComposeRead >= 0, 'chmod after the final re-read');
+    files[ENV] = 'IMAGE_HOST=reg\n';
+    // with the final check failing, no chmod happens at all
+    calls.modes[ENV] = '644';
+    calls.ops.length = 0;
+    let envReads = 0;
+    calls.onRead = () => {};
+    const realExecProbe = calls.beforeProbe;
+    calls.beforeProbe = (path) => { if (path === ENV && ++envReads === 2) files[ENV] += 'LATE=1\n'; };
+    res = await post(port, { ...secretSvc, name: 'pay5' });
+    calls.beforeProbe = realExecProbe;
+    calls.onRead = undefined;
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /files changed while Add Service was running/);
+    assert.ok(!calls.ops.some((o) => o.startsWith('exec chmod')), 'no chmod when the final check fails');
+    assert.strictEqual(calls.modes[ENV], '644');
+    files[ENV] = 'IMAGE_HOST=reg\n';
+    calls.modes[ENV] = '600';
 
     // another configured compose file in the same directory shares the .env: it is read and checked too
     const ADMIN = '/srv/app/docker-compose.admin.yml';
@@ -262,23 +294,34 @@ server.listen(0, async () => {
     assert.strictEqual(res.status, 200, await res.text());
     assert.ok(calls.exec.some((c) => c.includes(`docker compose -p 'app' -f '${STACK}' config -q`)), calls.exec.join('\n'));
 
-    // a detected stack putting something in .env: its containers must run from the compose file's directory
-    const wdSvc = { name: 'wdsvc', image: 'reg/wd', tag: '1' };
-    const beforeWd = { compose: files[STACK], env: files[ENV] };
-    for (const [dirs, re] of [
-      [[], /No container of project app reports its working directory, so Dockyard cannot tell which \.env it reads; nothing was written/],
-      [['/srv/app', '/opt/elsewhere'], /Project app runs from \/opt\/elsewhere, not from \/srv\/app where its compose file is/],
-    ]) {
+    // a detected stack whose working dir is not confirmed: its .env is not used. The tag goes inline
+    // (with a note), secret rows are refused; confirmed (its containers run from the compose dir): .env as usual
+    const envBeforeWd = files[ENV];
+    for (const [i, [dirs, why]] of [
+      [[], /no container of project app reports its working directory, so Dockyard cannot confirm which \.env it reads/],
+      [['/srv/app', '/opt/elsewhere'], /project app runs from \/opt\/elsewhere, not from \/srv\/app where its compose file is/],
+    ].entries()) {
       calls.workdirs.app = dirs;
-      for (const dryRun of [true, false]) {
-        res = await postTo(port, `id:${autoId}`, { ...wdSvc, dryRun });
-        assert.strictEqual(res.status, 500);
-        assert.match((await res.json()).error, re);
-      }
-      assert.deepStrictEqual({ compose: files[STACK], env: files[ENV] }, beforeWd, 'nothing written');
+      const inlineSvc = { name: `wd${i}`, image: 'reg/wd', tag: '1', environment: [{ key: 'TZ', value: 'UTC', secret: false }] };
+      res = await postTo(port, `id:${autoId}`, { ...inlineSvc, dryRun: true });
+      const pv = (await res.json()).preview;
+      assert.match(pv.note, /The tag is written inline \(image: reg\/wd:1\) because /);
+      assert.match(pv.note, why);
+      assert.deepStrictEqual(pv.env, []);
+      res = await postTo(port, `id:${autoId}`, inlineSvc);
+      assert.strictEqual(res.status, 200, await res.text());
+      assert.strictEqual(yaml.load(files[STACK]).services[`wd${i}`].image, 'reg/wd:1');
+      assert.strictEqual(files[ENV], envBeforeWd, '.env untouched');
+      const composeBeforeSecret = files[STACK];
+      res = await postTo(port, `id:${autoId}`, { name: `wds${i}`, image: 'reg/wd', tag: '1', environment: [{ key: 'API_KEY', value: 'k', secret: true }] });
+      assert.strictEqual(res.status, 500);
+      const { error } = await res.json();
+      assert.match(error, /This stack's \.env cannot hold secrets safely: /);
+      assert.match(error, why);
+      assert.strictEqual(files[STACK], composeBeforeSecret, 'nothing written');
     }
     calls.workdirs.app = ['/srv/app/', '/srv/app'];
-    res = await postTo(port, `id:${autoId}`, wdSvc);
+    res = await postTo(port, `id:${autoId}`, { name: 'wdsvc', image: 'reg/wd', tag: '1' });
     assert.strictEqual(res.status, 200, await res.text());
     assert.ok(files[ENV].includes('TAG_WDSVC=1'));
 
