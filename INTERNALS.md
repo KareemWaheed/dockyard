@@ -114,31 +114,55 @@ Every UI action sends an HTTP POST to the backend. The backend opens (or reuses)
 
 ### Load Dashboard (Refresh)
 
-**What runs on the remote server — for each configured compose stack:**
+**What runs on the remote server — two commands for the whole host:**
 
 ```bash
-# 1. List all containers in the stack (running + stopped)
-docker compose -f "/path/to/docker-compose.yml" ps --all --format json
+# 1. Every container on the host (running + stopped)
+docker ps -a --no-trunc --format "{{.ID}}"
 
-# 2. Inspect them all in a single call to get image, env vars, labels, state
-docker inspect "container1" "container2" ...
+# 2. Inspect them all in a single call: image, env vars, labels, state
+docker inspect "id1" "id2" ...
 ```
 
-**Then, to find standalone containers (not in any stack):**
+The backend then groups the containers into stacks by the labels Docker Compose puts on every container it creates (`backend/services/stacks.js`):
+
+| Label | Used for |
+|---|---|
+| `com.docker.compose.project.config_files` | **The stack key.** One stack per compose file list (`a.yml,b.yml` for a multi-file stack); relative paths are resolved against the working dir |
+| `com.docker.compose.project.working_dir` | Resolving relative `config_files` |
+| `com.docker.compose.project` | Shown as the stack's project; not used for grouping, since two compose files can run under one project name (each container goes with the file(s) it was created from) |
+| `com.docker.compose.service` | The service name used by every action |
+
+- **Detected stacks become rows.** The first time a compose file list is seen, the poll inserts a `compose_stacks` row for it with `auto = 1` and a default name: the directory of the (first) file, e.g. `beta` for `/home/ec2-user/stacks/beta/docker-compose.yml` (`app/docker-compose.prod.yml` when two files in one directory would both be `app`). Action routes only accept a registered path, so this is what lets them act on a detected stack.
+- **Rows are overrides.** A row with the same path (registered by hand before, or a detected row edited in Settings) gives the stack its display name, version info, order (`position`) and `hidden` flag. Existing rows need no change. With two rows for one path, the oldest wins.
+- A **manual** row (`auto = 0`) whose path has no containers still shows, empty, so a stack can be registered before it is started. A **detected** row with no containers left is not shown (the project was removed); it comes back if its containers do.
+- A **hidden** stack is left out together with its containers (they do not move to standalone).
+- Containers without `config_files` (not created by Compose) are listed as **standalone**.
+- Containers with `com.dockyard.managed=true` are managed; each container gets `stackPath` (the row's path), `stackName`, `serviceName` and `hasVersionInfo`.
+- If `docker inspect` fails the poll fails (503) instead of showing every container as standalone.
+
+Each stack in the response carries `id` (its row) and `index` (its position among the server's rows in id order, which is what `POST /api/services/:env/:stackIdx` addresses). The dashboard sends `index`, not the stack's place on screen, since hidden rows and `position` make the two differ. `resolveStackRef(db, serverId, ref)` in `services/stacks.js` finds a row by `id:<n>`, an absolute path, or an index, for routes that want to address a stack by id or path.
+
+**Multi-file stacks** (`config_files` lists several files) run every command with all of them, in order (`docker compose -f a.yml -f b.yml restart web`), because a command with only some of the files would recreate containers without the others' settings. Restart, Up, Force Recreate, Pull & Recreate, Stop, logs and build info work; the file edits (Update Tag, Update Env, Managed toggle, Add Service) are refused ("This stack uses several compose files (...); Dockyard only edits single-file stacks. Edit it by hand.").
+
+Commands use `-f` only: the project name is resolved by Compose from the file (`name:`), `.env` (`COMPOSE_PROJECT_NAME`) or the directory, as before. A stack started with `-p <name>` and none of those would not be matched by the actions.
+
+---
+
+### Build info (version info)
+
+Fetched on demand when the drawer's Build info tab opens:
 
 ```bash
-# 3. List every container on the host
-docker ps -a --format "{{json .}}"
-
-# 4. Inspect only the ones not already seen in compose stacks
-docker inspect "standalone1" ...
+docker inspect --format '{{json .Config.Labels}}' "container-name"
+docker compose -f "/path/to/docker-compose.yml" exec -T "service" cat "/app/git.properties"
 ```
 
-The backend then:
-- Parses the JSON output from `docker compose ps` (handles both NDJSON and array format)
-- Merges inspect data (image, env, labels, state) onto each container
-- Marks containers with `com.dockyard.managed=true` as managed
-- Returns stacks + standalone containers to the browser
+Where the file is comes from, in order:
+1. the container's labels `com.dockyard.version-info.path` and `com.dockyard.version-info.format` (`json` or `properties`; without a format, a path ending in `.json` is json). A format other than those two is ignored. Labels are read from the container on the server, never from the request, and only when the container's service label is the requested service;
+2. the stack row's `version_info_json` (`{ "service": { "path", "format" } }`, edited in Settings).
+
+The poll sets `hasVersionInfo` with the same rule, from the labels it already has.
 
 ---
 
@@ -393,7 +417,7 @@ Authentication options (tried in order):
 | Table | Purpose |
 |---|---|
 | `servers` | One row per environment — host, SSH credentials, docker compose command |
-| `compose_stacks` | One or more compose file paths per server |
+| `compose_stacks` | Compose stacks per server: registered by hand, or inserted by the poll for a detected compose file (`auto`). Holds the display name, `version_info_json`, `hidden` and `position`. Settings saves update rows in place by id (by path when the payload has no id), so ids stay stable; rows left out of a save are deleted |
 | `deploy_history` | Append-only log of every action (tag changes, restarts, etc.) |
 | `notifications` | Webhook / email targets, optional per-environment filtering |
 | `app_config` | GitLab token, AWS SG config, build project definitions |
@@ -520,7 +544,8 @@ dockyard/
 │   └── services/
 │       ├── ssh.js              # SSH connection pool + exec/readFile/writeFile
 │       ├── git.js              # Git clone / fetch / checkout / spawn build
-│       ├── docker.js           # Parse docker compose ps + docker inspect output
+│       ├── docker.js           # Parse docker inspect output + version info files
+│       ├── stacks.js           # Group containers into stacks by compose labels; stack rows + version-info lookup
 │       ├── compose.js          # Read & rewrite docker-compose.yml / .env files
 │       ├── stack-lock.js       # One compose/.env edit per stack directory at a time
 │       ├── history.js          # Write deploy history rows to SQLite
