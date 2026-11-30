@@ -28,6 +28,10 @@ require.cache[require.resolve('../services/ssh')] = {
       if (rm) delete files[rm[1]];
       const touch = /^touch '(.+?)' && chmod '600' /.exec(cmd);
       if (touch) { files[touch[1]] = ''; calls.modes[touch[1]] = '600'; }
+      const stat = /^stat -c %a '(.+)'$/.exec(cmd);
+      if (stat) return `${calls.modes[stat[1]] || '600'}\n`;
+      const chmod = /^chmod 600 '(.+)'$/.exec(cmd);
+      if (chmod) { if (calls.chmodFails) throw new Error('Command failed (exit 1): chmod: Operation not permitted'); calls.modes[chmod[1]] = '600'; }
       return '';
     },
     readFile: async (_c, p) => { if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
@@ -149,6 +153,35 @@ server.listen(0, async () => {
     assert.deepStrictEqual(added.environment, ['TZ=UTC', 'DB_PASSWORD=${BETA_BACKEND_DB_PASSWORD}']);
     assert.strictEqual(added.labels[0], 'com.dockyard.managed=true');
     assert.strictEqual(calls.exec[calls.exec.length - 1], `timeout --kill-after=30s 900s docker compose -f '${STACK}' up -d 'beta-backend'`);
+
+    // an existing group/other-readable .env that gets a secret: dry run says so, the real run chmods it to 600 first
+    const secretSvc = { name: 'pay', image: 'reg/pay', tag: '1', environment: [{ key: 'API_KEY', value: 'k', secret: true }] };
+    files[ENV] = 'IMAGE_HOST=reg\n';
+    calls.modes[ENV] = '644';
+    res = await post(port, { ...secretSvc, dryRun: true });
+    assert.strictEqual((await res.json()).preview.note, '.env was mode 644; it will be set to 600 because it now holds secrets');
+    assert.strictEqual(calls.modes[ENV], '644', 'dry run changes no permissions');
+    calls.chmodFails = true;
+    const composeBefore = files[STACK];
+    res = await post(port, secretSvc);
+    calls.chmodFails = false;
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /readable by other users \(mode 644\) and chmod 600 failed, so no secret was written/);
+    assert.strictEqual(files[ENV], 'IMAGE_HOST=reg\n', 'nothing written when chmod fails');
+    assert.strictEqual(files[STACK], composeBefore);
+    calls.exec.length = 0;
+    res = await post(port, secretSvc);
+    text = await res.text();
+    assert.strictEqual(res.status, 200, text);
+    assert.strictEqual(JSON.parse(text).note, '.env was mode 644; it was set to 600 because it now holds secrets');
+    assert.strictEqual(calls.modes[ENV], '600');
+    assert.ok(calls.exec.indexOf(`chmod 600 '${ENV}'`) < calls.exec.findIndex((c) => c.includes('config -q')), 'chmod before the check');
+    assert.ok(files[ENV].includes('PAY_API_KEY=k'));
+    // already private: no chmod, no note
+    calls.exec.length = 0;
+    res = await post(port, { ...secretSvc, name: 'pay2' });
+    assert.deepStrictEqual(await res.json(), { ok: true });
+    assert.ok(!calls.exec.some((c) => c.startsWith('chmod')));
 
     // invalid Traefik input is refused before anything is read
     calls.exec.length = 0;

@@ -12,18 +12,46 @@ const { withStackLock, stackLockKey } = require('../services/stack-lock');
 
 router.param('env', rejectDisabledEnv);
 
+// The one place a stack is looked up from the URL (by index, in insertion order).
+function findStack(server, stackRef) {
+  const stacks = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
+  return stacks[parseInt(stackRef)];
+}
+
+// Secrets must not land in a .env other users can read. Returns null when the existing .env
+// is already private (no group/other bits), else its current mode (e.g. '644'); with
+// `fix`, also runs chmod 600 and throws if that fails (nothing has been written yet).
+async function privateEnvMode(conn, envPath, fix) {
+  const quoted = shellQuote(envPath);
+  let mode;
+  try {
+    mode = (await exec(conn, `stat -c %a ${quoted}`)).trim();
+  } catch (err) {
+    throw new Error(`Cannot check the permissions of ${envPath}, so no secret was written: ${err.message}`);
+  }
+  if (!/^[0-7]{3,4}$/.test(mode)) throw new Error(`Cannot check the permissions of ${envPath} (stat printed ${JSON.stringify(mode)}), so no secret was written`);
+  if ((parseInt(mode, 8) & 0o077) === 0) return null;
+  if (fix) {
+    try {
+      await exec(conn, `chmod 600 ${quoted}`);
+    } catch (err) {
+      throw new Error(`${envPath} is readable by other users (mode ${mode}) and chmod 600 failed, so no secret was written: ${err.message}`);
+    }
+  }
+  return mode;
+}
+
 // POST /api/services/:env/:stackIdx
 // body: { name, image, tag?, ports, restart, environment, traefik?, dryRun? }
 //   environment: [{ key, value, secret }] (secret rows go to .env) or the old { KEY: value } form (all inline)
 //   traefik: { hosts, pathPrefix?, port, middlewares[] } or absent for an internal service
-//   dryRun: plan only and return { preview: { yaml, env } } (secret values masked); nothing is written
+//   dryRun: plan only and return { preview: { yaml, env, note } } (secret values masked); nothing is written
 router.post('/:env/:stackIdx', async (req, res) => {
   const { env, stackIdx } = req.params;
   const server = db.prepare('SELECT * FROM servers WHERE env_key = ?').get(env);
   if (!server) return res.status(404).json({ error: `Unknown env: ${env}` });
 
-  const stacks = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
-  const stack = stacks[parseInt(stackIdx)];
+  const stack = findStack(server, stackIdx);
   if (!stack) return res.status(404).json({ error: 'Stack not found' });
 
   const serverCfg = {
@@ -53,19 +81,25 @@ router.post('/:env/:stackIdx', async (req, res) => {
       const envContent = needsEnvFile(def) ? await readOptionalFile({ exec, readFile }, conn, envPath) : null;
       return { composeContent, envContent, ...planAddService(composeContent, envContent, def) };
     };
+    // An existing .env that gets a secret is made private (600) first; a new one is created 600.
+    const tightens = (p) => p.env !== null && p.envContent !== null && p.envLines.some((l) => l.secret && !l.reused);
+    const modeNote = (mode, done) => (mode ? `.env was mode ${mode}; ${done ? 'it was set' : 'it will be set'} to 600 because it now holds secrets` : null);
     if (dryRun) {
       const p = await plan();
-      return res.json({ ok: true, preview: { yaml: p.block, env: p.envLines } });
+      const mode = tightens(p) ? await privateEnvMode(conn, envPath, false) : null;
+      return res.json({ ok: true, preview: { yaml: p.block, env: p.envLines, note: modeNote(mode, false) } });
     }
+    let note = null;
     await withStackLock(stackLockKey(env, stack.path), async () => {
       const p = await plan();
+      if (tightens(p)) note = modeNote(await privateEnvMode(conn, envPath, true), true);
       const files = [{ path: stack.path, previous: p.composeContent, next: p.compose }];
       if (p.env !== null) files.push({ path: envPath, previous: p.envContent, next: p.env, createMode: '600' });
       await applyComposeChange({ conn, exec, readFile, writeFile }, {
         dc, stackPath: stack.path, files, upArgs: shellQuote(name),
       });
     });
-    res.json({ ok: true });
+    res.json(note ? { ok: true, note } : { ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
