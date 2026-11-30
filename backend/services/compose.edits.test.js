@@ -42,12 +42,16 @@ const existing = 'services:\n  a:\n    image: x:1\n    volumes: [d:/d]\n';
 assert.throws(() => appendService(existing, { name: 'a', image: 'y:2' }), /Service a already exists in this stack/);
 assert.ok(read11(appendService(existing, { name: 'b', image: 'y:2' })).services.a.volumes, 'other services kept');
 
-// --- `- A` (no `=`) is the entry for A: replaced with A=v, not duplicated.
+// --- `- A` (no `=`) is the entry for A: an inline edit replaces it with A=v, not a duplicate.
 const bareEntry = 'services:\n  a:\n    environment:\n      - A\n      - B=1\n';
 assert.strictEqual(addEnvVarToCompose(bareEntry, 'a', 'A', 'v'), 'services:\n  a:\n    environment:\n      - A=v\n      - B=1\n');
+// update-env: Compose fills `- A` (and map `A:` with no value) from .env, like A=${A},
+// so A is written to .env and the compose file is left alone.
+assert.deepStrictEqual(applyEnvChanges(bareEntry, 'X=1\nA=old\n', 'a', [{ key: 'A', value: 'v' }]), { compose: null, env: 'X=1\nA=v\n' });
+assert.deepStrictEqual(applyEnvChanges(bareEntry, '', 'a', [{ key: 'A', value: 'p$ss' }]), { compose: null, env: "A='p$ss'\n" });
 assert.deepStrictEqual(
-  applyEnvChanges(bareEntry, '', 'a', [{ key: 'A', value: 'v' }]),
-  { compose: 'services:\n  a:\n    environment:\n      - A=v\n      - B=1\n', env: null },
+  applyEnvChanges('services:\n  a:\n    environment:\n      A:\n      B: "1"\n', '', 'a', [{ key: 'A', value: 'v' }]),
+  { compose: null, env: 'A=v\n' },
 );
 // A key that merely starts with A is a different entry.
 assert.deepStrictEqual(read11(addEnvVarToCompose('services:\n  a:\n    environment:\n      - AB\n', 'a', 'A', 'v')).services.a.environment, ['AB', 'A=v']);

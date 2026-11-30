@@ -564,9 +564,12 @@ function applyEnvChanges(composeContent, envContent, serviceName, changes) {
     let current;
     if (Array.isArray(service.environment)) {
       const entry = service.environment.find((e) => typeof e === 'string' && (e === key || e.startsWith(`${key}=`)));
-      current = entry?.slice(key.length + 1);
+      // `- KEY` (no `=`): Compose fills it from the environment / .env, like KEY=${KEY}.
+      current = entry === key ? `\${${key}}` : entry?.slice(key.length + 1);
     } else {
-      current = service.environment?.[key];
+      const env = service.environment;
+      // `KEY:` with no value is the map form of the same thing.
+      current = env && Object.prototype.hasOwnProperty.call(env, key) && env[key] == null ? `\${${key}}` : env?.[key];
     }
     const refs = typeof current === 'string' ? varRefNames(current) : [];
     if (refs.length) {

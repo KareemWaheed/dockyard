@@ -189,13 +189,13 @@ Opens the env panel. On save:
 ```bash
 cat "/path/to/docker-compose.yml"
 # Backend edits KEY=VALUE in place (or appends it); comments and anchors in the file are kept.
-# A bare `- KEY` entry (value taken from the shell) counts as KEY's entry and becomes `- KEY=VALUE`.
+# A bare `- KEY` entry (or map `KEY:` with no value) is filled by Compose from .env, so it is handled as Case B: KEY is written to .env.
 # The value is literal: every `$` is written as `$$`, so the container gets exactly what was typed.
 echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
 docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 ```
 
-**Case B — variable uses `${VAR}` or `$VAR` syntax** (sourced from `.env` file):
+**Case B — variable uses `${VAR}` or `$VAR` syntax, or is a bare `- KEY`** (sourced from `.env` file):
 
 ```bash
 cat "/path/to/.env"
