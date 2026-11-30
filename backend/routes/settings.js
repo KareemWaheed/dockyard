@@ -6,7 +6,7 @@ const { encrypt, decryptField } = require("../encryption");
 const { isValidComposeCmd, isValidProjectKey, isValidEnvKey, INVALID_COMPOSE_CMD } = require('../services/validate');
 
 const path = require("path").posix;
-const { rowKey } = require("../services/stacks");
+const { rowKey, filesKey } = require("../services/stacks");
 const { rowHasContainers } = require("../services/stack-presence");
 
 const SENSITIVE_FIELDS = ["ssh_password", "ssh_key_content", "ssh_passphrase"];
@@ -91,14 +91,16 @@ router.post("/servers", (req, res) => {
 });
 
 // Saves a server's stack rows from Settings.
-//   - Entries with an id update that row; then entries without one update the row with the same
-//     (normalised) path, else insert a manual row. Ids stay stable; the payload order becomes
+//   - Entries with an id update that row; then entries without one update the manual row with
+//     the same (normalised) path, else insert a manual row. Ids stay stable; the payload order becomes
 //     `position`. A detected (auto) row keeps its path: it is the file list its containers carry.
 //   - Only rows the client knew about are deleted: a manual row listed in `knownIds` (the ids the
 //     form loaded) and missing from the payload, or any row in `deletedIds`. A row the poll
 //     detected after the form was opened is never deleted by a stale save. A detected row in
 //     `deletedIds` that the latest containers poll (services/stack-presence.js) saw with
-//     containers, or with no poll in the last two minutes, is hidden instead.
+//     containers, or with no poll in the last two minutes, is hidden instead, unless a manual
+//     entry of this save takes its compose file (detected -> manual in one save): then it is
+//     deleted, since the manual stack now owns those containers.
 //   - Two entries for one path are refused (StackConflict).
 class StackConflict extends Error {}
 function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {}) {
@@ -126,11 +128,11 @@ function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {})
     stacks.forEach((stack, i) => {
       if (target[i] || stack.id != null || !stack.path) return;
       const key = manualKey(stack.path);
-      const row = existing.find((r) => !kept.has(r.id) && !deleted.has(r.id) && rowKey(r) === key);
+      const row = existing.find((r) => !r.auto && !kept.has(r.id) && !deleted.has(r.id) && rowKey(r) === key);
       if (row) { target[i] = row; kept.add(row.id); }
     });
 
-    const keys = new Map(); // normalised path -> stack name, to refuse duplicates
+    const keys = new Map(); // rowKey -> stack name, to refuse duplicates (a manual file, a detected files+project)
     const claim = (key, name) => {
       if (keys.has(key)) throw new StackConflict(`Two stacks use the same compose file: ${key}`);
       keys.set(key, name);
@@ -150,7 +152,7 @@ function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {})
     });
     for (const r of existing) {
       if (kept.has(r.id)) continue;
-      if (deleted.has(r.id) && r.auto && rowHasContainers(serverId, r.id) !== false) {
+      if (deleted.has(r.id) && r.auto && !keys.has(filesKey(r)) && rowHasContainers(serverId, r.id) !== false) {
         // Still has containers (or no recent poll says otherwise): it would be detected again.
         hide.run(r.id);
       } else if (deleted.has(r.id) || (known.has(r.id) && !r.auto)) remove.run(r.id);

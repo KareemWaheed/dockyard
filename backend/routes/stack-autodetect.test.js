@@ -41,7 +41,7 @@ const INSPECT = {
 const PS = { [BETA]: [['beta-api', 'api'], ['beta-web', 'web']], [LATER]: [] };
 
 const calls = [];
-const mode = { vanished: false, garbage: 0, failPs: null, extra: null };
+const mode = { vanished: false, garbage: 0, failPs: null, flakyPs: 0, extra: null };
 require.cache[require.resolve('../services/ssh')] = {
   exports: {
     connect: async () => ({}),
@@ -50,7 +50,8 @@ require.cache[require.resolve('../services/ssh')] = {
       calls.push(cmd);
       const psCmd = /^docker compose -f '(.+?)' ps --all --format json$/.exec(cmd);
       if (psCmd) {
-        if (mode.failPs === psCmd[1]) throw Object.assign(new Error('Command failed (exit 14): open ...: no such file or directory'), { exitCode: 14 });
+        if (mode.failPs === psCmd[1]) throw Object.assign(new Error('Command failed (exit 14): open /x/docker-compose.yml: no such file or directory\nsecond line with details'), { exitCode: 14 });
+        if (mode.flakyPs > 0 && psCmd[1] === BETA) { mode.flakyPs--; throw new Error('(SSH) Channel open failure: open failed'); }
         return (PS[psCmd[1]] || []).map(([Name, Service]) => JSON.stringify({ Name, Service, State: 'running', Image: 'x' })).join('\n');
       }
       const all = { ...INSPECT, ...(mode.extra || {}) };
@@ -142,23 +143,33 @@ server.listen(0, async () => {
     mode.garbage = 2;
     const broken = await json('/servers/stage/containers');
     assert.strictEqual(broken.status, 503);
-    assert.match(broken.body.error, /docker inspect output could not be read: permission denied while trying to connect/);
+    assert.match(broken.body.error, /^docker inspect output could not be read \(.+; 0 bytes\): permission denied while trying to connect/);
 
-    // a manual row whose ps fails: error on that stack; nothing new is detected on that poll
+    // a manual ps that could not open a channel is retried once
+    mode.flakyPs = 1;
+    const flaky = await json('/servers/stage/containers');
+    assert.strictEqual(flaky.body.stacks.find((s) => s.name === 'Beta').containers.length, 2);
+    assert.strictEqual(flaky.body.stacks.find((s) => s.name === 'Beta').error, undefined);
+
+    // a manual row whose ps fails (its file was deleted): error on that stack (first line only),
+    // kept for Settings; a new unrelated project still shows and gets its row
     mode.failPs = BETA;
     mode.extra = { fff: inspectItem('fff', 'newbie', labels('/srv/new/docker-compose.yml', 'newbie')) };
     const failed = await json('/servers/stage/containers');
     assert.strictEqual(failed.status, 200, JSON.stringify(failed.body));
     const fb = failed.body.stacks.find((s) => s.name === 'Beta');
     assert.deepStrictEqual(fb.containers, []);
-    assert.match(fb.error, /no such file or directory/);
-    assert.ok(!failed.body.stacks.some((s) => s.containers.some((c) => c.name === 'newbie')));
+    assert.strictEqual(fb.error, 'Command failed (exit 14): open /x/docker-compose.yml: no such file or directory');
+    assert.strictEqual(rows().find((x) => x.path === BETA).last_error, fb.error);
+    assert.ok(failed.body.stacks.some((s) => s.containers.some((c) => c.name === 'newbie')), 'unrelated project shows');
+    assert.ok(rows().some((x) => x.path === '/srv/new/docker-compose.yml' && x.auto === 1), 'and gets its row');
     assert.ok(!failed.body.standalone.some((c) => c.name.startsWith('beta-')), "the failed stack's containers are not standalone");
-    assert.ok(!rows().some((x) => x.path === '/srv/new/docker-compose.yml'), 'no auto row on that poll');
+    assert.ok(!rows().some((x) => x.path.startsWith(`${BETA},`)), "no row for a group in the failed stack's directory");
     assert.ok(failed.body.stacks.some((s) => s.name === 'app'), 'existing detected stacks still show');
     mode.failPs = null;
     mode.extra = null;
     await json('/servers/stage/containers'); // back to normal (and fresh presence for Settings)
+    assert.strictEqual(rows().find((x) => x.path === BETA).last_error, null);
 
     // ── actions ──
     calls.length = 0;
@@ -168,6 +179,15 @@ server.listen(0, async () => {
     calls.length = 0;
     await json('/containers/stage/nginx/stop', 'POST', { stackPath: INFRA, serviceName: 'nginx' });
     assert.ok(calls.includes(`docker compose -p 'letsencrypt-docker-compose' -f '${INFRA}' stop 'nginx'`), calls.join('\n'));
+    // one file run as a second project: its own row; stackId picks it, the path alone the first
+    mode.extra = { ggg: inspectItem('ggg', 'nginx2', labels(INFRA, 'nginx', { 'com.docker.compose.project': 'infra' })) };
+    await json('/servers/stage/containers');
+    const second = rows().find((x) => x.path === INFRA && x.project === 'infra');
+    assert.strictEqual(second.name, 'infra (infra)');
+    calls.length = 0;
+    await json('/containers/stage/nginx2/stop', 'POST', { stackPath: INFRA, stackId: second.id, serviceName: 'nginx' });
+    assert.ok(calls.includes(`docker compose -p 'infra' -f '${INFRA}' stop 'nginx'`), calls.join('\n'));
+    mode.extra = null;
     calls.length = 0;
     await json('/containers/stage/beta-web/restart', 'POST', { stackPath: BETA, serviceName: 'web' });
     assert.ok(calls.includes(`docker compose -f '${BETA}' restart 'web'`), `manual row: exactly as on master\n${calls.join('\n')}`);
@@ -242,6 +262,26 @@ server.listen(0, async () => {
     after = rows();
     assert.strictEqual(get(fresh), undefined, 'no containers: deleted');
     assert.strictEqual(get(infra.id).hidden, 1, 'still has containers: hidden instead');
+
+    // detected -> manual in one save: remove the detected row and add its file by hand
+    const put2c = await json(`/settings/servers/${sid}`, 'PUT', serverBody({
+      knownIds: after.map((s) => s.id),
+      stacks: [...after.filter((s) => s.id !== infra.id).map((s) => ({ id: s.id, name: s.name, path: s.path, hidden: !!s.hidden, versionInfo: {} })),
+        { name: 'Infra (manual)', path: INFRA, versionInfo: {} }],
+      deletedIds: [infra.id],
+    }));
+    assert.strictEqual(put2c.status, 200, JSON.stringify(put2c.body));
+    after = rows();
+    assert.strictEqual(get(infra.id), undefined, 'the detected row is deleted, not hidden');
+    assert.ok(after.some((s) => s.path === INFRA && s.auto === 0 && s.name === 'Infra (manual)'));
+    PS[INFRA] = [['nginx', 'nginx']];
+    const conv = await json('/servers/stage/containers');
+    assert.deepStrictEqual(conv.body.stacks.filter((s) => s.path === INFRA).map((s) => [s.name, s.auto, s.containers.map((c) => c.name)]),
+      [['Infra (manual)', false, ['nginx']]], 'the manual stack takes the file');
+    calls.length = 0;
+    await json('/containers/stage/nginx/restart', 'POST', { stackPath: INFRA, serviceName: 'nginx' });
+    assert.ok(calls.includes(`docker compose -f '${INFRA}' restart 'nginx'`), `by path, the manual row wins
+${calls.join('\n')}`);
 
     // a manual row's path can change; it carries nothing stale (no project)
     const put2b = await json(`/settings/servers/${sid}`, 'PUT', serverBody({
