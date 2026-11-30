@@ -59,7 +59,38 @@ function connect(env, serverCfg) {
 // `up --pull` cannot hold the stack lock forever. Override per call with { timeoutMs }.
 const DEFAULT_EXEC_TIMEOUT_MS = 15 * 60 * 1000;
 
-function exec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
+// sshd allows a limited number of sessions per connection (MaxSessions, 10 by default), and a
+// channel over the limit fails to open. At most this many exec channels run at once on one
+// connection; the rest wait their turn (their time limit starts when they run). Streams opened
+// with conn.exec directly (log following) are not counted.
+const MAX_CHANNELS_PER_CONNECTION = 8;
+const slots = new WeakMap(); // conn -> { active, queue }
+
+function acquireChannel(conn) {
+  let s = slots.get(conn);
+  if (!s) { s = { active: 0, queue: [] }; slots.set(conn, s); }
+  if (s.active < MAX_CHANNELS_PER_CONNECTION) { s.active++; return Promise.resolve(); }
+  return new Promise((resolve) => s.queue.push(resolve));
+}
+
+function releaseChannel(conn) {
+  const s = slots.get(conn);
+  if (!s) return;
+  const next = s.queue.shift();
+  if (next) next(); // the slot passes straight to the next command
+  else s.active--;
+}
+
+async function exec(conn, command, options) {
+  await acquireChannel(conn);
+  try {
+    return await runExec(conn, command, options);
+  } finally {
+    releaseChannel(conn);
+  }
+}
+
+function runExec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let stream = null;
@@ -120,4 +151,4 @@ function disconnect(env) {
   }
 }
 
-module.exports = { DEFAULT_EXEC_TIMEOUT_MS, connect, exec, readFile, writeFile, disconnect };
+module.exports = { DEFAULT_EXEC_TIMEOUT_MS, MAX_CHANNELS_PER_CONNECTION, connect, exec, readFile, writeFile, disconnect };
