@@ -5,6 +5,7 @@ const { appendService } = require('../services/compose');
 const { decryptField } = require('../encryption');
 const { shellQuote, isValidName } = require('../services/shell');
 const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
+const { applyComposeChange } = require('../services/compose-apply');
 
 // POST /api/services/:env/:stackIdx
 // body: { name, image, ports, environment, restart }
@@ -38,8 +39,11 @@ router.post('/:env/:stackIdx', async (req, res) => {
     const conn = await connect(env, serverCfg);
     const composeContent = await readFile(conn, stack.path);
     const updated = appendService(composeContent, { name, image, ports, environment, restart });
-    await writeFile(conn, stack.path, updated);
-    await exec(conn, `${dc} -f ${shellQuote(stack.path)} up -d ${shellQuote(name)}`);
+    await applyComposeChange({ conn, exec, writeFile }, {
+      dc, stackPath: stack.path,
+      files: [{ path: stack.path, previous: composeContent, next: updated }],
+      upArgs: shellQuote(name),
+    });
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
