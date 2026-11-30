@@ -56,7 +56,13 @@ assert.deepStrictEqual(p.envLines, [
   { name: 'BETA_BACKEND_DB_PASSWORD', line: `BETA_BACKEND_DB_PASSWORD=${MASK}`, secret: true, reused: false },
 ]);
 assert.ok(!JSON.stringify(p.envLines).includes('p$ss') && !p.block.includes('p$ss'), 'preview never carries the secret');
-assert.deepStrictEqual(read(p.block)['beta-backend'], svc, 'preview block is the service that is written');
+assert.deepStrictEqual(read(p.block).services['beta-backend'], svc, 'preview block is the service that is written');
+
+// --- The preview is written like the file: `restart: no` must stay the string "no" under YAML 1.1.
+p = plan(stack, null, { name: 'job', image: 'reg/job', tag: '1', restart: 'no' });
+assert.strictEqual(read(p.compose).services.job.restart, 'no');
+assert.strictEqual(read(p.block).services.job.restart, 'no');
+assert.ok(p.compose.endsWith(p.block.replace(/^services:\r?\n/, '')), 'preview block text is the text appended to the file');
 
 // --- No .env yet: it is created with the new lines only.
 p = plan(stack, null, stage);

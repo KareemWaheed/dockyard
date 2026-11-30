@@ -1,4 +1,3 @@
-const YAML = require('yaml');
 const {
   insertService, parseComposeDoc, composeToJS, labelsToObject,
   escapeComposeDollars, envFileValue, updateEnvVar, readEnvVar,
@@ -191,7 +190,8 @@ function planAddService(composeContent, envContent, def) {
     envLines.push({ name: v.name, line: `${v.name}=${v.secret ? MASK : text}`, secret: v.secret, reused });
   }
 
-  const block = YAML.stringify({ [name]: service }, { lineWidth: 0 });
+  // Written by the same YAML 1.1 writer as the compose file (`restart: "no"` stays quoted).
+  const block = insertService('services:\n', name, service);
   return { compose, env: envChanged ? env : null, block, envLines };
 }
 
