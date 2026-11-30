@@ -210,7 +210,7 @@ docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 **Refused (nothing is written, the error says what to edit by hand):**
 - An entry that is a YAML alias, or a key the map inherits through `<<` (adding it would hide the inherited value). Other keys of a map that has a `<<` are its own and can be edited; a service with `<<` can get a new `environment`/`labels` as long as the merged defaults do not define one.
 - A node that carries an anchor another service uses through an alias: the service itself, its `environment`/`labels` block, or the entry: "… is shared through anchor &name with other services; edit it by hand".
-- A value built from several references (`KEY=jdbc://${HOST}:${PORT}`): the error names only the referenced variables, never the value (it may hold a password).
+- A value that mixes literal text or several variables (`KEY=jdbc://${HOST}:${PORT}`, "KEY mixes literal text or several variables (HOST, PORT)"): the error names only the referenced variables, never the value (it may hold a password).
 - A `.env` value containing a single quote or a backslash: no quoting reads it back the same in every Compose v2 version.
 - A `.env` variable whose current quoted value continues on the next lines: "VAR spans several lines in .env; edit it by hand".
 - A rewrite that, read back, would change anything other than the edited entry (for example a YAML 1.1 number like `mode: 0440` changing meaning): "Rewriting the compose file would change other settings too; nothing was written."

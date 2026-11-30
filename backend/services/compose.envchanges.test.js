@@ -81,7 +81,7 @@ for (const [label, file] of [['list', listStyle], ['map', mapStyle]]) {
   assert.strictEqual(r.compose, null, `${label}: compose untouched`);
   assert.throws(
     () => applyEnvChanges(file, ssoEnv, 'sso', [{ key: 'DB_URL', value: 'x' }]),
-    /several values/,
+    /mixes literal text or several variables/,
     `${label}: a value built from several references is refused`,
   );
 }

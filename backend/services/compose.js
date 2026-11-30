@@ -591,7 +591,7 @@ function applyEnvChanges(composeContent, envContent, serviceName, changes) {
       // KEY=${OTHER} (or $OTHER) is fed by OTHER in .env, so that is the variable to write.
       const ref = soleVarRef(current);
       // Name the variables only: the rest of the value may hold a secret.
-      if (!ref) throw new Error(`${key} is built from several values (${[...new Set(refs)].join(', ')}); edit the .env variables it references instead`);
+      if (!ref) throw new Error(`${key} mixes literal text or several variables (${[...new Set(refs)].join(', ')}); edit the .env variables it references instead`);
       envOut = updateEnvVar(envOut, ref, value);
       envChanged = true;
     } else {

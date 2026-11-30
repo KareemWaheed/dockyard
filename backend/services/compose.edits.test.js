@@ -9,7 +9,7 @@ const read11 = (text) => YAML.parse(text, { version: '1.1' });
 const secretUrl = 'services:\n  a:\n    environment:\n      - DB=postgres://u:s3cret@${HOST}/db\n';
 assert.throws(
   () => applyEnvChanges(secretUrl, '', 'a', [{ key: 'DB', value: 'x' }]),
-  (err) => err.message === 'DB is built from several values (HOST); edit the .env variables it references instead',
+  (err) => err.message === 'DB mixes literal text or several variables (HOST); edit the .env variables it references instead',
 );
 assert.throws(
   () => applyEnvChanges('services:\n  a:\n    environment:\n      DB: "p4ss-${A:-dflt-s3cret}-$B"\n', '', 'a', [{ key: 'DB', value: 'x' }]),
@@ -23,7 +23,7 @@ const bareMap = applyEnvChanges('services:\n  a:\n    environment:\n      A: $PW
 assert.deepStrictEqual(bareMap, { compose: null, env: 'PW=new\n' });
 assert.throws(
   () => applyEnvChanges('services:\n  a:\n    environment:\n      - A=$USER:$PW\n', '', 'a', [{ key: 'A', value: 'x' }]),
-  /A is built from several values \(USER, PW\)/,
+  /A mixes literal text or several variables \(USER, PW\)/,
 );
 
 // --- Detection reads the same Document the edit uses (review item 10).
