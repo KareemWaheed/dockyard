@@ -206,6 +206,21 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
         assert.notStrictEqual(out.status, 0);
         assert.ok(!fs.existsSync(`${dir}/killed-new.env`), 'no half-written new file');
         assert.deepStrictEqual(tmpLeft(), [], 'no temp file left');
+        // the copy fails and the restore fails too: said so, and the backup is kept (not deleted)
+        const failingBoth = 'cat() { if [ "$1" = "$tmp" ] || [ "$1" = "$bak" ]; then printf HALF; return 1; fi; command cat "$@"; }; ';
+        out = run(`${dir}/.env`, 'NEWER=1\n', undefined, failingBoth);
+        assert.notStrictEqual(out.status, 0);
+        assert.match(out.stderr, /restoring the previous content failed too; it is kept in /);
+        assert.doesNotMatch(out.stderr, /was restored/);
+        const kept = tmpLeft();
+        assert.strictEqual(kept.length, 1, 'only the backup is left');
+        assert.strictEqual(fs.readFileSync(`${tmpDir}/${kept[0]}`, 'utf8'), "NEW='x y'\n", 'it holds the previous content');
+        fs.writeFileSync(`${dir}/.env`, "NEW='x y'\n");
+        fs.rmSync(`${tmpDir}/${kept[0]}`);
+        // a closed stderr (SIGPIPE) cannot stop the restore: it runs before the message, and PIPE is trapped
+        const cmd = writeFileCommand('/t', 1);
+        assert.ok(/ HUP INT TERM PIPE;/.test(cmd), 'PIPE trapped');
+        assert.ok(cmd.indexOf('if restore; then') < cmd.indexOf('writing failed part-way'), 'restore before the message');
         // a target whose directory does not exist: the copy cannot even open it
         out = run(`${dir}/missing-dir/.env`, 'X=1\n');
         assert.notStrictEqual(out.status, 0);

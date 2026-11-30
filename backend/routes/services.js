@@ -9,24 +9,33 @@ const { shellQuote } = require('../services/shell');
 const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const { readOptionalFile, applyComposeChange } = require('../services/compose-apply');
 const { rejectDisabledEnv } = require('../services/server-enabled');
-const { withStackLock, stackLockKey } = require('../services/stack-lock');
+const { withStackLock, stackLockKey, hostKey } = require('../services/stack-lock');
 const { resolveStackRef, isMultiFile, rowFiles, composeProject } = require('../services/stacks');
 
 router.param('env', rejectDisabledEnv);
+
+// Reading another stack's compose file for the router check: short, since the host's router lock is held.
+const OTHER_STACK_READ_MS = 30 * 1000;
 
 // The one place a stack is looked up from the URL: `id:<n>`, an absolute path, or an index.
 function findStack(server, stackRef) {
   return resolveStackRef(db, server.id, stackRef);
 }
 
-// The other compose files that read the same .env: every file of every other stack row of this
-// server (manual or detected; all files of a detected multi-file row) that has a file in this
-// stack's directory. Each file once, never the stack's own.
+// Every stack row on this host: this server's and those of any env row whose host text matches.
+function hostRows(server) {
+  return db.prepare('SELECT cs.*, s.host AS server_host FROM compose_stacks cs JOIN servers s ON s.id = cs.server_id ORDER BY cs.id').all()
+    .filter((row) => row.server_id === server.id || hostKey({ host: row.server_host }) === hostKey(server));
+}
+
+// The other compose files that read the same .env: every file of every other stack row on this
+// host (manual or detected, under any env row; all files of a detected multi-file row) that has
+// a file in this stack's directory. Each file once, never the stack's own.
 function sameDirFiles(server, stack) {
   const own = path.normalize(stack.path);
   const dir = path.dirname(own);
   const files = new Set();
-  for (const row of db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? ORDER BY id').all(server.id)) {
+  for (const row of hostRows(server)) {
     if (row.id === stack.id) continue;
     const rowPaths = rowFiles(row).map((f) => path.normalize(f));
     if (!rowPaths.some((f) => path.dirname(f) === dir)) continue;
@@ -35,18 +44,13 @@ function sameDirFiles(server, stack) {
   return [...files];
 }
 
-// Traefik router names are global on a Docker host, and several env rows may point at one host.
-const hostKey = (server) => String(server.host || '').trim().toLowerCase();
-
 // Every compose file of every stack row on this host (any env row whose host text matches; an IP
 // and a hostname of one machine do not match) except the stack's own file and `checked` (its
 // siblings, read and checked already). A file in this directory under another env row is included.
 function otherStackFiles(server, stack, checked) {
   const skip = new Set([path.normalize(stack.path), ...checked]);
-  const rows = db.prepare('SELECT cs.*, s.host AS server_host FROM compose_stacks cs JOIN servers s ON s.id = cs.server_id ORDER BY cs.id').all()
-    .filter((row) => row.server_id === server.id || hostKey({ host: row.server_host }) === hostKey(server));
   const files = new Set();
-  for (const row of rows) {
+  for (const row of hostRows(server)) {
     if (row.id === stack.id) continue;
     rowFiles(row).map((f) => path.normalize(f)).filter((f) => !skip.has(f)).forEach((f) => files.add(f));
   }
@@ -128,6 +132,14 @@ function requestDigest(server, stack, def) {
   return crypto.createHmac('sha256', REQUEST_KEY).update(canonical).digest('hex');
 }
 
+// Why an .env mode is changed to 600: group/other can read it, the owner cannot write it, or other.
+function envModeReason(mode, readable, notWritable, other) {
+  const m = parseInt(mode, 8);
+  if (m & 0o077) return readable;
+  if ((m & 0o600) !== 0o600) return notWritable;
+  return other;
+}
+
 // Secrets must not land in a .env other users can read, and Dockyard must be able to write it.
 // Returns null when the existing .env is already 600, else its current mode (e.g. '644', or
 // '400' which the owner cannot write); with `fix`, also runs chmod 600 and throws if that fails
@@ -147,7 +159,7 @@ async function privateEnvMode(conn, envPath, fix) {
     try {
       await exec(conn, `chmod 600 ${quoted}`);
     } catch (err) {
-      const why = parseInt(mode, 8) & 0o077 ? 'is readable by other users' : 'is not owner read-write';
+      const why = envModeReason(mode, 'is readable by other users', 'is not writable by its owner', `is not 600`);
       throw new Error(`${envPath} ${why} (mode ${mode}) and chmod 600 failed, so no secret was written: ${err.message}`);
     }
   }
@@ -212,12 +224,18 @@ router.post('/:env/:stackIdx', async (req, res) => {
       const envContent = usesEnv ? await readOptionalFile({ exec, readFile }, conn, envPath) : null;
       // Every compose file of this directory reads the .env: an unreadable one is not guessed at.
       // A file that no longer exists (a stale stack row) reads nothing, so it is skipped.
+      // A file the server refused to read (exit code: missing or inaccessible directory, permission
+      // denied) is a fact about that file; a timeout or a broken channel is not, and fails the action.
+      const refused = (err) => typeof err.exitCode === 'number' && !err.timedOut;
+      const unreadable = []; // { path, reason } skipped for the router check only
       const siblings = [];
       for (const file of sameDirFiles(server, stack)) {
         let content;
         try {
           content = await readOptionalFile({ exec, readFile }, conn, file);
         } catch (err) {
+          // Only the router check needs it when nothing goes in .env: skipped like other stacks' files.
+          if (!usesEnv && refused(err)) { unreadable.push({ path: file, reason: err.message }); continue; }
           throw new Error(`Cannot read ${file}, which shares this stack's .env, so nothing was written: ${err.message}`);
         }
         if (content !== null) siblings.push({ path: file, content });
@@ -225,22 +243,30 @@ router.post('/:env/:stackIdx', async (req, res) => {
       let routerNote = null;
       if (def.traefik) {
         await refuseRouterOnHost(conn, def.name);
-        // Other stacks' files only add to the container check above: one that cannot be read (a
-        // stale row whose directory was removed, another user's directory) or parsed is skipped
-        // and named in the note, so it cannot block every routed Add Service on the host.
-        const files = otherStackFiles(server, stack, siblings.map((s) => s.path).concat(sameDirFiles(server, stack)));
-        const read = await Promise.all(files.map((file) => readOptionalFile({ exec, readFile }, conn, file)
-          .then((content) => ({ path: file, content }), () => ({ path: file, unreadable: true }))));
-        const { skipped } = refuseRouterInOtherStacks(read.filter((f) => !f.unreadable && f.content !== null), def.name);
-        const notChecked = read.filter((f) => f.unreadable).map((f) => f.path).concat(skipped);
-        if (notChecked.length) routerNote = `Could not read ${notChecked.join(', ')} to check Traefik router ${def.name} there; check by hand that no service in ${notChecked.length > 1 ? 'them' : 'it'} declares it.`;
+        // Other stacks' files only add to the container check above: one the server refuses to
+        // read (a stale row whose directory was removed, another user's directory) or that cannot
+        // be parsed is skipped and named in the note, so it cannot block every routed Add Service
+        // on the host. Each read gets 30s: a hung mount must not hold the host's router lock.
+        const files = otherStackFiles(server, stack, siblings.map((s) => s.path).concat(unreadable.map((u) => u.path)));
+        const read = await Promise.all(files.map((file) => readOptionalFile({ exec, readFile }, conn, file, { timeoutMs: OTHER_STACK_READ_MS })
+          .then((content) => ({ path: file, content }), (err) => {
+            if (!refused(err)) throw new Error(`Cannot read ${file} to check Traefik router ${def.name}, so nothing was written: ${err.message}`);
+            unreadable.push({ path: file, reason: err.message });
+            return null;
+          })));
+        const { skipped } = refuseRouterInOtherStacks(read.filter((f) => f && f.content !== null), def.name);
+        const notes = [];
+        if (unreadable.length) notes.push(`Could not read ${unreadable.map((u) => `${u.path} (${u.reason.replace(/\s+/g, ' ').trim().slice(0, 120)})`).join(', ')}`);
+        if (skipped.length) notes.push(`could not parse ${skipped.join(', ')}`);
+        const count = unreadable.length + skipped.length;
+        if (count) routerNote = `${notes.join('; ')}, so Traefik router ${def.name} was not checked there; check by hand that no service in ${count > 1 ? 'them' : 'it'} declares it.`;
       }
       const planned = planAddService(composeContent, envContent, def, { composeDir, siblings, envBlocked });
       return { composeContent, envContent, siblings, snapshot: snapshotOf(composeContent, envContent, siblings, envBlocked), ...planned, note: [planned.note, routerNote].filter(Boolean).join(' ') || null };
     };
     // An existing .env that gets a secret is made private (600) first; a new one is created 600.
     const tightens = (p) => p.env !== null && p.envContent !== null && p.envLines.some((l) => l.secret && !l.reused);
-    const modeNote = (mode, done) => (mode ? `.env was mode ${mode}; ${done ? 'it was set' : 'it will be set'} to 600 because it now holds secrets.` : null);
+    const modeNote = (mode, done) => (mode ? `.env was mode ${mode}; ${done ? 'it was set' : 'it will be set'} to 600 ${envModeReason(mode, 'because it now holds secrets', 'so the secret can be written', 'for the secret')}.` : null);
     const joinNotes = (...notes) => notes.filter(Boolean).join(' ') || null;
     if (dryRun === true) {
       const p = await plan();
@@ -248,7 +274,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
       return res.json({ ok: true, preview: { yaml: p.block, env: p.envLines, note: joinNotes(p.note, modeNote(mode, false)), snapshot: `${p.snapshot}.${request}` } });
     }
     let note = null;
-    const create = () => withStackLock(stackLockKey(env, stack.path), async () => {
+    const create = () => withStackLock(stackLockKey(server, stack.path), async () => {
       const p = await plan();
       if (snapshot !== undefined && snapshot.split('.')[0] !== p.snapshot) {
         throw Object.assign(new Error("The stack's files changed since the preview; nothing was written. Preview again"), { status: 409 });

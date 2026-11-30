@@ -147,7 +147,9 @@ function refuseRouterInOtherStacks(files, router) {
   for (const f of files) {
     let parsed;
     try {
-      [parsed] = parseFiles([f]);
+      // Any file on the host lands here: aliases are bounded so a hostile or broken file cannot
+      // expand without limit (a "billion laughs" file throws and is skipped).
+      parsed = { ...f, doc: parseComposeDoc(f.content).toJS({ maxAliasCount: 100 }) || {} };
     } catch {
       skipped.push(f.path);
       continue;

@@ -19,7 +19,7 @@ const files = { [STACK]: original };
 require.cache[require.resolve('../services/ssh')] = {
   exports: {
     connect: async () => ({}),
-    exec: async (_c, cmd) => {
+    exec: async (_c, cmd, opts) => {
       calls.exec.push(cmd);
       calls.ops.push(`exec ${cmd}`);
       if (calls.onExec) await calls.onExec(cmd);
@@ -30,6 +30,7 @@ require.cache[require.resolve('../services/ssh')] = {
       if (cmd.startsWith("docker ps -a --format '{{.Names}}")) return calls.hostLabels || '';
       const probe = /^if \[ -e '(.+?)' \]; then cat /.exec(cmd); // readOptionalFile: exit 3 when missing
       if (probe) {
+        if (calls.onProbeOpts) calls.onProbeOpts(probe[1], opts);
         if (calls.beforeProbe) calls.beforeProbe(probe[1]);
         if ((calls.unreadable || []).includes(probe[1])) throw Object.assign(new Error('Command failed (exit 1): cat: Permission denied'), { exitCode: 1 });
         // a symlink to a missing file: readOptionalFile's exit 5
@@ -220,7 +221,7 @@ server.listen(0, async () => {
       calls.modes[ENV] = mode;
       calls.exec.length = 0;
       res = await post(port, { ...secretSvc, name: svcName });
-      assert.deepStrictEqual(await res.json(), { ok: true, note: `.env was mode ${mode}; it was set to 600 because it now holds secrets.` }, `mode ${mode}`);
+      assert.deepStrictEqual(await res.json(), { ok: true, note: `.env was mode ${mode}; it was set to 600 so the secret can be written.` }, `mode ${mode}`);
       assert.ok(calls.exec.includes(`chmod 600 '${ENV}'`), `chmod for mode ${mode}`);
       assert.strictEqual(calls.modes[ENV], '600');
     }
@@ -229,8 +230,21 @@ server.listen(0, async () => {
     calls.chmodFails = true;
     res = await post(port, { ...secretSvc, name: 'pay400b' });
     calls.chmodFails = false;
-    assert.match((await res.json()).error, /is not owner read-write \(mode 400\) and chmod 600 failed/);
+    assert.match((await res.json()).error, /is not writable by its owner \(mode 400\) and chmod 600 failed/);
+    // 700: owner can read and write, so neither "readable by others" nor "not writable" is claimed
+    calls.modes[ENV] = '700';
+    calls.chmodFails = true;
+    res = await post(port, { ...secretSvc, name: 'pay700' });
+    calls.chmodFails = false;
+    assert.match((await res.json()).error, /is not 600 \(mode 700\) and chmod 600 failed/);
     calls.modes[ENV] = '600';
+    // already 600: no first chmod, but still set to 600 right before the .env write (step 3 may be stale)
+    calls.ops.length = 0;
+    res = await post(port, { ...secretSvc, name: 'pay600' });
+    assert.deepStrictEqual(await res.json(), { ok: true });
+    assert.ok(!calls.ops.includes(`exec chmod 600 '${ENV}'`), 'no first chmod');
+    const env600Write = calls.ops.indexOf(`write ${ENV}`);
+    assert.strictEqual(calls.ops[env600Write - 1], `exec touch '${ENV}' && chmod '600' '${ENV}'`, 'the 600 step right before the write');
     // the chmod runs only after the last changed-files check; if the write is then rolled back,
     // the content is restored but the 600 stays, and the error says so
     files[ENV] = 'IMAGE_HOST=reg\n';
@@ -384,6 +398,21 @@ server.listen(0, async () => {
     assert.strictEqual(files[STACK], editedMeanwhile, 'the outside edit is kept');
     assert.ok(!calls.ops.some((o) => o.startsWith('write ')), 'no write');
 
+    // the same for a compose file sharing the .env: 409 too
+    const SIB = '/srv/app/sib.yml';
+    const sibRow = db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Sib', ?)").run(sid, SIB).lastInsertRowid;
+    files[SIB] = 'services:\n  s:\n    image: s:1\n';
+    let sibReads = 0;
+    calls.beforeProbe = (p) => { if (p === SIB && ++sibReads === 2) files[SIB] += '# edited meanwhile\n'; };
+    calls.ops.length = 0;
+    res = await post(port, { ...snapSvc, name: 'snapsib' });
+    calls.beforeProbe = undefined;
+    assert.strictEqual(res.status, 409);
+    assert.match((await res.json()).error, /\/srv\/app\/sib\.yml, which shares this stack's \.env, changed while Add Service was running/);
+    assert.ok(!calls.ops.some((o) => o.startsWith('write ')), 'no write');
+    db.prepare('DELETE FROM compose_stacks WHERE id = ?').run(sibRow);
+    delete files[SIB];
+
     // unchanged since the preview: created
     res = await post(port, { ...snapSvc, dryRun: true });
     const fresh = (await res.json()).preview.snapshot;
@@ -478,16 +507,51 @@ server.listen(0, async () => {
     res = await post(port, { ...routed, name: 'fresh', dryRun: true });
     assert.strictEqual(res.status, 200);
     let note = (await res.json()).preview.note;
-    assert.match(note, /Could not read .*\/srv\/gone\/docker-compose\.yml.*to check Traefik router fresh there/);
-    assert.match(note, /\/srv\/third\/docker-compose\.yml/);
+    assert.match(note, /Could not read \/srv\/gone\/docker-compose\.yml \(.*Permission denied\); could not parse \/srv\/third\/docker-compose\.yml, so Traefik router fresh was not checked there; check by hand that no service in them declares it\./);
+    // ... and the note reaches Create's answer too, not only the preview
+    res = await post(port, { ...routed, name: 'fresh' });
+    assert.strictEqual(res.status, 200);
+    assert.match((await res.json()).note, /could not parse \/srv\/third\/docker-compose\.yml, so Traefik router fresh was not checked there/);
     calls.unreadable = [];
+    // a timeout or a broken channel is not "unreadable": the action fails instead of skipping the file
+    calls.beforeProbe = (p) => { if (p === THIRD) throw Object.assign(new Error('Command timed out after 30s and was abandoned; check the server'), { timedOut: true }); };
+    res = await post(port, { ...routed, name: 'fresh3', dryRun: true });
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /Cannot read \/srv\/third\/docker-compose\.yml to check Traefik router fresh3, so nothing was written: Command timed out/);
+    calls.beforeProbe = (p) => { if (p === THIRD) throw new Error('Channel open failure'); };
+    res = await post(port, { ...routed, name: 'fresh3', dryRun: true });
+    assert.match((await res.json()).error, /Cannot read \/srv\/third\/docker-compose\.yml.*Channel open failure/);
+    calls.beforeProbe = undefined;
+    // other stacks' files get a short time limit (the host's router lock is held meanwhile)
+    let seenTimeout;
+    calls.onProbeOpts = (p, opts) => { if (p === THIRD) seenTimeout = opts && opts.timeoutMs; };
     files[THIRD] = 'services:\n  t:\n    image: t:1\n';
+    res = await post(port, { ...routed, name: 'fresh4', dryRun: true });
+    calls.onProbeOpts = undefined;
+    assert.strictEqual(seenTimeout, 30000);
+    // aliases are bounded in other stacks' files: a "billion laughs" file is skipped, not expanded
+    const lol = ['a: &a ["x","x","x","x","x","x","x","x","x","x"]'];
+    for (let i = 1; i < 9; i++) lol.push(`${String.fromCharCode(97 + i)}: &${String.fromCharCode(97 + i)} [${Array(10).fill(`*${String.fromCharCode(96 + i)}`).join(',')}]`);
+    files[THIRD] = `${lol.join('\n')}\nservices:\n  t:\n    image: t:1\n`;
+    res = await post(port, { ...routed, name: 'fresh5', dryRun: true });
+    assert.strictEqual(res.status, 200);
+    assert.match((await res.json()).preview.note, /could not parse \/srv\/third\/docker-compose\.yml/);
+    files[THIRD] = 'services:\n  t:\n    image: t:1\n';
+    // this stack's own file registered under another env row is not "another stack"
+    const ownRow = db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'OwnTwice', ?)").run(sid2, STACK).lastInsertRowid;
+    res = await post(port, { ...routed, name: 'web', dryRun: true });
+    assert.match((await res.json()).error, /Service web already exists in this stack/, 'refused as its own service, not as another stack\'s router');
+    db.prepare('DELETE FROM compose_stacks WHERE id = ?').run(ownRow);
     // a file in this stack's own directory registered under another env row on the same host is checked too
     const SAMEDIR = '/srv/app/other-env.yml';
     db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'SameDir', ?)").run(sid2, SAMEDIR);
     files[SAMEDIR] = 'services:\n  o:\n    image: o:1\n    labels: ["traefik.http.routers.samedir.rule=Host(`s.example.com`)"]\n';
     res = await post(port, { ...routed, name: 'samedir', dryRun: true });
     assert.match((await res.json()).error, /Traefik router samedir is already used by service o of \/srv\/app\/other-env\.yml/);
+    // ...and as a file sharing this stack's .env: its variables count too
+    files[SAMEDIR] = 'services:\n  o:\n    image: o:${TAG_VARS}\n';
+    res = await post(port, { name: 'vars', image: 'reg/vars', tag: '1', dryRun: true });
+    assert.match((await res.json()).error, /TAG_VARS is already used by service o of \/srv\/app\/other-env\.yml/);
     delete files[SAMEDIR];
     // a missing file reads as nothing: no note
     res = await post(port, { ...routed, name: 'fresh2', dryRun: true });
@@ -504,6 +568,7 @@ server.listen(0, async () => {
     const OTHER = '/srv/other/docker-compose.yml';
     const otherId = db.prepare('SELECT id FROM compose_stacks WHERE path = ?').get(OTHER).id;
     files[OTHER] = 'services:\n  web:\n    image: w:1\n';
+    let labelsBefore = calls.hostLabels; // put back after each race
     const raceSvc = { name: 'race', image: 'reg/race:1', traefik: { hosts: 'race.example.com', port: 80 } };
     calls.onExec = async (cmd) => {
       const up = / up -d '(.+)'$/.exec(cmd);
@@ -513,7 +578,7 @@ server.listen(0, async () => {
     };
     const raced = await Promise.all([post(port, raceSvc), postTo(port, `id:${otherId}`, raceSvc)]);
     calls.onExec = undefined;
-    calls.hostLabels = '';
+    calls.hostLabels = labelsBefore;
     const outcomes = await Promise.all(raced.map(async (r) => ({ status: r.status, body: await r.json() })));
     assert.deepStrictEqual(outcomes.map((o) => o.status).sort(), [200, 500], JSON.stringify(outcomes));
     assert.match(outcomes.find((o) => o.status === 500).body.error, /Traefik router race is already used by container race on this server/);
@@ -522,6 +587,7 @@ server.listen(0, async () => {
 
     // the same race across two env rows that point at one host ('h' and ' H '): one per-host lock
     const thirdId = db.prepare('SELECT id FROM compose_stacks WHERE path = ?').get(THIRD).id;
+    labelsBefore = calls.hostLabels;
     const hostSvc = { ...raceSvc, name: 'hrace' };
     calls.onExec = async (cmd) => {
       // a slow host check too: without one shared lock both requests would pass it before either writes
@@ -536,7 +602,7 @@ server.listen(0, async () => {
       fetch(`http://127.0.0.1:${port}/api/services/dev2/id:${thirdId}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(hostSvc) }),
     ]);
     calls.onExec = undefined;
-    calls.hostLabels = '';
+    calls.hostLabels = labelsBefore;
     const hostOutcomes = await Promise.all(hostRaced.map(async (r) => ({ status: r.status, body: await r.json() })));
     assert.deepStrictEqual(hostOutcomes.map((o) => o.status).sort(), [200, 500], JSON.stringify(hostOutcomes));
     assert.strictEqual([STACK, THIRD].filter((f) => yaml.load(files[f]).services.hrace).length, 1, 'one stack on the host gets the router');

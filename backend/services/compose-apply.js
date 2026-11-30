@@ -10,15 +10,15 @@ const path = require('path').posix;
 // is missing is refused (5): treating it as missing would make the next write follow the link
 // and create a file outside the stack directory.
 const MISSING_EXIT = 3;
-async function readOptionalFile({ exec }, conn, remotePath) {
+async function readOptionalFile({ exec }, conn, remotePath, execOptions) {
   const file = shellQuote(remotePath);
   const dir = shellQuote(path.dirname(remotePath));
   try {
-    return await exec(conn, `if [ -e ${file} ]; then cat ${file}; elif [ -L ${file} ]; then exit 5; elif [ -d ${dir} ] && [ -x ${dir} ]; then exit ${MISSING_EXIT}; else exit 4; fi`);
+    return await exec(conn, `if [ -e ${file} ]; then cat ${file}; elif [ -L ${file} ]; then exit 5; elif [ -d ${dir} ] && [ -x ${dir} ]; then exit ${MISSING_EXIT}; else exit 4; fi`, execOptions);
   } catch (err) {
     if (err.exitCode === MISSING_EXIT) return null;
-    if (err.exitCode === 4) throw new Error(`Cannot read ${remotePath}: its directory is missing or not accessible`);
-    if (err.exitCode === 5) throw new Error(`${remotePath} is a symlink to a missing file; fix or remove it by hand`);
+    if (err.exitCode === 4) throw Object.assign(new Error(`Cannot read ${remotePath}: its directory is missing or not accessible`), { exitCode: 4 });
+    if (err.exitCode === 5) throw Object.assign(new Error(`${remotePath} is a symlink to a missing file; fix or remove it by hand`), { exitCode: 5 });
     throw err;
   }
 }
@@ -96,7 +96,11 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
       entry.done = true;
     }
   } catch (err) {
-    throw new Error(`Writing ${written[written.length - 1].file.path} failed: ${err.message} ${await restore()}`);
+    const failed = written[written.length - 1].file.path;
+    // The remote write may still be running (sshd does not stop it when the channel closes) and
+    // could land after a restore: nothing is restored, the files need checking by hand.
+    if (err.timedOut) throw new Error(`Write outcome unknown: writing ${failed} did not answer in time, so nothing was restored. Check ${written.map((w) => w.file.path).join(' and ')} by hand. ${err.message}`);
+    throw new Error(`Writing ${failed} failed: ${err.message} ${await restore()}`);
   }
 
   try {
