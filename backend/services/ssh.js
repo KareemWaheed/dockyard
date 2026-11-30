@@ -92,6 +92,8 @@ function exec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
         if (code !== 0) {
           const failure = new Error(`Command failed (exit ${code}): ${stderr || stdout}`);
           failure.exitCode = code; // callers can tell a failed `test -e` from a broken connection
+          failure.stdout = stdout; // e.g. `docker inspect` exits 1 for one missing id but prints the rest
+          failure.stderr = stderr;
           return finish(reject, failure);
         }
         return finish(resolve, stdout);
