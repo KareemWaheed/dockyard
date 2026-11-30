@@ -56,12 +56,20 @@ function exec(conn, command) {
   return new Promise((resolve, reject) => {
     conn.exec(command, (err, stream) => {
       if (err) return reject(err);
-      let stdout = '';
-      let stderr = '';
-      stream.on('data', (d) => stdout += d);
-      stream.stderr.on('data', (d) => stderr += d);
+      // Keep the raw bytes and decode once: a multibyte UTF-8 character split across
+      // two chunks would be corrupted if each chunk were decoded on its own.
+      const out = [];
+      const errOut = [];
+      stream.on('data', (d) => out.push(Buffer.from(d)));
+      stream.stderr.on('data', (d) => errOut.push(Buffer.from(d)));
       stream.on('close', (code) => {
-        if (code !== 0) return reject(new Error(`Command failed (exit ${code}): ${stderr || stdout}`));
+        const stdout = Buffer.concat(out).toString('utf8');
+        const stderr = Buffer.concat(errOut).toString('utf8');
+        if (code !== 0) {
+          const failure = new Error(`Command failed (exit ${code}): ${stderr || stdout}`);
+          failure.exitCode = code; // callers can tell a failed `test -e` from a broken connection
+          return reject(failure);
+        }
         resolve(stdout);
       });
     });
