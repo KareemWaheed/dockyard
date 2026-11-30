@@ -250,7 +250,8 @@ function appendService(composeContent, serviceDef) {
   const doc = parseComposeDoc(composeContent);
   const services = doc.get('services', true);
   const node = doc.createNode(buildServiceObject(serviceDef));
-  if (services == null) doc.set('services', doc.createNode({ [serviceDef.name]: node }));
+  // `services:` with no value parses as a null Scalar: same as a missing key.
+  if (services == null || (YAML.isScalar(services) && services.value == null)) doc.set('services', doc.createNode({ [serviceDef.name]: node }));
   else if (YAML.isMap(services)) services.set(serviceDef.name, node);
   else throw new Error('services in the compose file is not a map');
   return stringifyComposeDoc(doc, composeContent);

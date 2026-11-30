@@ -128,6 +128,15 @@ assert.strictEqual(
   'removing the managed label only removes that line',
 );
 
+// --- An empty `services:` key is treated like a missing one.
+for (const empty of ['services:\n', 'name: app\nservices:\n']) {
+  assert.deepStrictEqual(
+    yaml.load(appendService(empty, { name: 'api', image: 'api:1' })).services.api.image,
+    'api:1',
+    `appendService on ${JSON.stringify(empty)}`,
+  );
+}
+
 // --- Duplicate managed labels: enabling keeps the first one's position as =true, drops the rest.
 const dupLabels = 'services:\n  web:\n    image: web:1\n    labels:\n      - com.dockyard.managed=false\n      - keep=1\n      - com.dockyard.managed=false\n';
 assert.strictEqual(
