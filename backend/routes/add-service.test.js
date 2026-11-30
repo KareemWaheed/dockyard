@@ -214,6 +214,13 @@ server.listen(0, async () => {
     assert.ok(calls.exec.includes(`stat -L -c %a '${ENV}'`));
     assert.ok(!calls.exec.some((c) => c.startsWith('chmod')));
     calls.symlinks = [];
+    // mode 000 (stat prints `0`) is private: no chmod, no error
+    calls.modes[ENV] = '0';
+    calls.exec.length = 0;
+    res = await post(port, { ...secretSvc, name: 'pay0' });
+    assert.deepStrictEqual(await res.json(), { ok: true });
+    assert.ok(!calls.exec.some((c) => c.startsWith('chmod')), 'no chmod for mode 000');
+    calls.modes[ENV] = '600';
     // the chmod runs only after the last changed-files check; if the write is then rolled back,
     // the content is restored but the 600 stays, and the error says so
     files[ENV] = 'IMAGE_HOST=reg\n';

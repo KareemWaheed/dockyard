@@ -103,7 +103,8 @@ async function privateEnvMode(conn, envPath, fix) {
   } catch (err) {
     throw new Error(`Cannot check the permissions of ${envPath}, so no secret was written: ${err.message}`);
   }
-  if (!/^[0-7]{3,4}$/.test(mode)) throw new Error(`Cannot check the permissions of ${envPath} (stat printed ${JSON.stringify(mode)}), so no secret was written`);
+  // stat prints no leading zeros: mode 000 is `0`, 040 is `40`.
+  if (!/^[0-7]{1,4}$/.test(mode)) throw new Error(`Cannot check the permissions of ${envPath} (stat printed ${JSON.stringify(mode)}), so no secret was written`);
   if ((parseInt(mode, 8) & 0o077) === 0) return null;
   if (fix) {
     try {
