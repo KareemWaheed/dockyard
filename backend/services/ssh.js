@@ -61,8 +61,9 @@ const DEFAULT_EXEC_TIMEOUT_MS = 15 * 60 * 1000;
 
 // sshd allows a limited number of sessions per connection (MaxSessions, 10 by default), and a
 // channel over the limit fails to open. At most this many exec channels run at once on one
-// connection; the rest wait their turn (their time limit starts when they run). Streams opened
-// with conn.exec directly (log following) are not counted.
+// connection; the rest wait their turn (their time limit starts when they run). Code that opens
+// a channel with conn.exec directly (log following) takes a slot with acquireChannel and gives it
+// back with releaseChannel when the stream ends.
 const MAX_CHANNELS_PER_CONNECTION = 8;
 const slots = new WeakMap(); // conn -> { active, queue }
 
@@ -151,4 +152,4 @@ function disconnect(env) {
   }
 }
 
-module.exports = { DEFAULT_EXEC_TIMEOUT_MS, MAX_CHANNELS_PER_CONNECTION, connect, exec, readFile, writeFile, disconnect };
+module.exports = { DEFAULT_EXEC_TIMEOUT_MS, MAX_CHANNELS_PER_CONNECTION, acquireChannel, releaseChannel, connect, exec, readFile, writeFile, disconnect };
