@@ -29,10 +29,10 @@ export default function EnvPage() {
   const activeName = open?.env === env ? open.container : null;
   const onOpen = (name) => openDrawer(env, name, 'deploy');
   const [selected, setSelected] = useState(() => new Set());
-  // Path of the stack the Add service dialog is for: the list can change between polls
+  // Row id of the stack the Add service dialog is for: the list can change between polls
   // (detected stacks come and go), so a position in it could point at another stack.
   const [addTo, setAddTo] = useState(null);
-  const addStack = q.data?.stacks?.find((s) => s.path === addTo) ?? null;
+  const addStack = q.data?.stacks?.find((s) => s.id === addTo) ?? null;
   useEffect(() => setSelected(new Set()), [env]);
   const toggleSelect = (name) => setSelected((s) => { const n = new Set(s); n.has(name) ? n.delete(name) : n.add(name); return n; });
   const selectedContainers = flattenEnv(q.data).filter((c) => c.managed && !c.standalone && selected.has(c.name));
@@ -73,7 +73,8 @@ export default function EnvPage() {
         )}
         {q.data?.stacks?.map((stack) => (
           <StackTable
-            key={stack.path}
+            /* one file list can be two detected stacks (two projects): key by row, or files + project */
+            key={stack.id ?? `${stack.path}|${stack.project}`}
             env={env}
             title={stack.name}
             subtitle={stack.error
@@ -86,7 +87,7 @@ export default function EnvPage() {
             selected={selected}
             onToggleSelect={toggleSelect}
             headerRight={canAddService(stack) &&
-              <Button size="sm" variant="ghost" aria-label={`Add service to ${stack.name}`} onClick={() => setAddTo(stack.path)}>
+              <Button size="sm" variant="ghost" aria-label={`Add service to ${stack.name}`} onClick={() => setAddTo(stack.id)}>
                 <Plus className="size-3.5" /> Add service
               </Button>
             }
