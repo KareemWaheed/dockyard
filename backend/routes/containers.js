@@ -219,7 +219,7 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
     if (mode === 'env') {
       const varName = extractTagVarName(imageLine);
       const envPath = path.join(path.dirname(stackPath), '.env');
-      const envContent = await readOptionalFile(readFile, conn, envPath);
+      const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
       oldTag = ((envContent ?? '').match(new RegExp(`^${escapeRegExp(varName)}=(.+)$`, 'm')) || [])[1]?.trimEnd() ?? null;
       file = { path: envPath, previous: envContent, next: updateEnvVar(envContent ?? '', varName, newTag) };
     } else {
@@ -262,7 +262,7 @@ router.post('/:env/:containerName/update-env', async (req, res) => {
     const conn = await connect(env, serverCfg);
     const composeContent = await readFile(conn, stackPath);
     const envPath = path.join(path.dirname(stackPath), '.env');
-    const envContent = await readOptionalFile(readFile, conn, envPath);
+    const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
     const out = applyEnvChanges(composeContent, envContent ?? '', serviceName, changes);
     const files = [];
     if (out.env !== null) files.push({ path: envPath, previous: envContent, next: out.env });

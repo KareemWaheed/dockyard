@@ -2,14 +2,16 @@ const { shellQuote } = require('./shell');
 
 // Reads a file that may not exist yet (e.g. a stack's .env): null when missing.
 // Any other read failure is thrown, so a flaky connection never passes for an
-// empty file that would then be overwritten.
-async function readOptionalFile(readFile, conn, remotePath) {
+// empty file that would then be overwritten. Missing is decided by the exit code of
+// `test -e` (1), never by the text of an error message, which depends on the locale.
+async function readOptionalFile({ exec, readFile }, conn, remotePath) {
   try {
-    return await readFile(conn, remotePath);
+    await exec(conn, `test -e ${shellQuote(remotePath)}`);
   } catch (err) {
-    if (/No such file or directory/.test(err.message)) return null;
+    if (err.exitCode === 1) return null;
     throw err;
   }
+  return readFile(conn, remotePath);
 }
 
 // Writes `files`, checks the stack with `<dc> config -q`, then runs `<dc> up -d <upArgs>`.
@@ -28,7 +30,7 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
     for (const { file: f, done } of [...written].reverse()) {
       try {
         // A failed write leaves unknown content (maybe truncated): always undo it.
-        if (done && (await readOptionalFile(readFile, conn, f.path)) !== f.next) {
+        if (done && (await readOptionalFile({ exec, readFile }, conn, f.path)) !== f.next) {
           skipped.push(`${f.path} changed since this action wrote it; left as is`);
           continue;
         }

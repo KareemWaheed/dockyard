@@ -11,6 +11,8 @@ function fakeRemote(initial, { failOn = [], failWrite = null, failRestore = fals
   let writeFailed = false;
   const exec = async (_conn, cmd) => {
     log.push(cmd);
+    const probe = /^test -e '(.+)'$/.exec(cmd); // readOptionalFile: exit 1 when missing
+    if (probe) { if (probe[1] in files) return ''; throw Object.assign(new Error('Command failed (exit 1): '), { exitCode: 1 }); }
     const rm = /^rm -f '(.+)'$/.exec(cmd);
     if (rm) { delete files[rm[1]]; return ''; }
     if (onCheck && cmd.includes('config -q')) onCheck(files);
@@ -39,9 +41,20 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
 
 (async () => {
   // readOptionalFile: missing -> null, other failures are thrown
-  assert.strictEqual(await readOptionalFile(async () => { throw new Error('Command failed (exit 1): cat: /x: No such file or directory'); }, {}, '/x'), null);
-  await assert.rejects(readOptionalFile(async () => { throw new Error('Timed out'); }, {}, '/x'), /Timed out/);
-  assert.strictEqual(await readOptionalFile(async () => 'A=1\n', {}, '/x'), 'A=1\n');
+  // Missing is decided by `test -e` exiting 1, whatever the (localised) message says.
+  const exitWith = (code, text) => async () => { throw Object.assign(new Error(`Command failed (exit ${code}): ${text}`), { exitCode: code }); };
+  const neverRead = async () => { throw new Error('must not read a missing file'); };
+  const probes = [];
+  assert.strictEqual(await readOptionalFile({ exec: async (_c, cmd) => { probes.push(cmd); return exitWith(1, '')(); }, readFile: neverRead }, {}, "/x/it's"), null);
+  assert.deepStrictEqual(probes, ["test -e '/x/it'\\''s'"], 'path is shell-quoted');
+  assert.strictEqual(await readOptionalFile({ exec: exitWith(1, 'Datei oder Verzeichnis nicht gefunden'), readFile: neverRead }, {}, '/x'), null);
+  // A "No such file" text with another exit code (or none) is not "missing": it is thrown.
+  await assert.rejects(readOptionalFile({ exec: exitWith(255, 'No such file or directory'), readFile: neverRead }, {}, '/x'), /exit 255/);
+  await assert.rejects(readOptionalFile({ exec: async () => { throw new Error('Timed out'); }, readFile: neverRead }, {}, '/x'), /Timed out/);
+  // Exists but the read fails: thrown, never treated as an empty file.
+  await assert.rejects(readOptionalFile({ exec: async () => '', readFile: async () => { throw new Error('Timed out'); } }, {}, '/x'), /Timed out/);
+  assert.strictEqual(await readOptionalFile({ exec: async () => '', readFile: async () => 'A=1\n' }, {}, '/x'), 'A=1\n');
+  assert.strictEqual(await readOptionalFile({ exec: async () => '', readFile: async () => '' }, {}, '/x'), '', 'an empty file is not a missing file');
 
   // success: write, validate, up — in that order
   let r = fakeRemote({ [STACK]: 'old' });

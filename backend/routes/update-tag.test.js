@@ -19,6 +19,8 @@ require.cache[require.resolve('../services/ssh')] = {
     connect: async () => ({}),
     exec: async (_c, cmd) => {
       calls.exec.push(cmd);
+      const probe = /^test -e '(.+)'$/.exec(cmd); // readOptionalFile: exit 1 when missing
+      if (probe) { if (probe[1] in files) return ''; throw Object.assign(new Error('Command failed (exit 1): '), { exitCode: 1 }); }
       const rm = /^rm -f '(.+)'$/.exec(cmd);
       if (rm) delete files[rm[1]];
       if (calls.failOn && cmd.includes(calls.failOn)) throw new Error(`Command failed (exit 1): ${calls.failOn.trim()} broke`);
