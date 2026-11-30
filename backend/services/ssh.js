@@ -14,6 +14,9 @@ function buildConnectConfig(sshCfg) {
     port: 22,
     username: sshCfg.username,
     readyTimeout: 10000,
+    // Notice a dead connection (about a minute) instead of waiting on it forever.
+    keepaliveInterval: 15000,
+    keepaliveCountMax: 4,
   };
   if (sshCfg.privateKeyPath) {
     const keyPath = path.isAbsolute(sshCfg.privateKeyPath)
@@ -52,18 +55,48 @@ function connect(env, serverCfg) {
   });
 }
 
-function exec(conn, command) {
+// A command that has not finished after this long is abandoned, so a hung
+// `up --pull` cannot hold the stack lock forever. Override per call with { timeoutMs }.
+const DEFAULT_EXEC_TIMEOUT_MS = 15 * 60 * 1000;
+
+function exec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
-    conn.exec(command, (err, stream) => {
-      if (err) return reject(err);
-      let stdout = '';
-      let stderr = '';
-      stream.on('data', (d) => stdout += d);
-      stream.stderr.on('data', (d) => stderr += d);
-      stream.on('close', (code) => {
-        if (code !== 0) return reject(new Error(`Command failed (exit ${code}): ${stderr || stdout}`));
-        resolve(stdout);
+    let settled = false;
+    let stream = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    // Armed before the channel is opened, so a stalled channel setup times out too.
+    const timer = setTimeout(() => {
+      if (stream) { try { stream.close(); } catch { /* already gone */ } }
+      const failure = new Error(`Command timed out after ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`} and was abandoned; check the server`);
+      failure.timedOut = true; // the remote command may still be running: its outcome is unknown
+      finish(reject, failure);
+    }, timeoutMs);
+    conn.exec(command, (err, channel) => {
+      if (err) return finish(reject, err);
+      stream = channel;
+      if (settled) { try { channel.close(); } catch { /* already gone */ } return undefined; }
+      // Keep the raw bytes and decode once: a multibyte UTF-8 character split across
+      // two chunks would be corrupted if each chunk were decoded on its own.
+      const out = [];
+      const errOut = [];
+      channel.on('data', (d) => out.push(Buffer.from(d)));
+      channel.stderr.on('data', (d) => errOut.push(Buffer.from(d)));
+      channel.on('close', (code) => {
+        const stdout = Buffer.concat(out).toString('utf8');
+        const stderr = Buffer.concat(errOut).toString('utf8');
+        if (code !== 0) {
+          const failure = new Error(`Command failed (exit ${code}): ${stderr || stdout}`);
+          failure.exitCode = code; // callers can tell a failed `test -e` from a broken connection
+          return finish(reject, failure);
+        }
+        return finish(resolve, stdout);
       });
+      return undefined;
     });
   });
 }
@@ -85,4 +118,4 @@ function disconnect(env) {
   }
 }
 
-module.exports = { connect, exec, readFile, writeFile, disconnect };
+module.exports = { DEFAULT_EXEC_TIMEOUT_MS, connect, exec, readFile, writeFile, disconnect };

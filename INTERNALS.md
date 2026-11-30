@@ -174,7 +174,7 @@ echo '<base64_encoded_content>' | base64 -d > "/path/to/.env"
 docker compose -f "/path/to/docker-compose.yml" up -d --pull always --force-recreate "service-name"
 ```
 
-The mode (hardcoded vs env-variable) is detected automatically by checking if the image line contains `${...}`.
+The mode is detected from the tag itself: Case B only when the image ends with a variable reference after the last `:` (`:${TAG}`, `:${TAG:-latest}`, ...). An image like `${REGISTRY}/app:1.2` has a literal tag, so Case A edits `1.2` in the compose file and leaves `REGISTRY` alone. An image with no tag (`host:5000/app`) is refused. The image is read with the same YAML parser the edit uses, so an image inherited through `<<` is found: in Case B its `.env` variable is updated; in Case A it is refused ("image of X is inherited through '<<'; edit it by hand"). An image that carries an anchor (`image: &img ...`) used by another service through `*img` is refused too ("image of X is shared through anchor &img with other services; edit it by hand"), since editing it would retag the other service as well.
 
 After success: the old and new tag are saved to deploy history, and a notification is sent if configured.
 
@@ -188,21 +188,40 @@ Opens the env panel. On save:
 
 ```bash
 cat "/path/to/docker-compose.yml"
-# Backend adds/replaces KEY=VALUE in the environment array, dumps YAML back
+# Backend edits KEY=VALUE in place (or appends it); comments and anchors in the file are kept.
+# A bare `- KEY` entry (or map `KEY:` with no value) is filled by Compose from .env, so it is handled as Case B: KEY is written to .env.
+# The value is literal: every `$` is written as `$$`, so the container gets exactly what was typed.
 echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
 docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 ```
 
-**Case B — variable uses `${VAR}` syntax** (sourced from `.env` file):
+**Case B — variable uses `${VAR}` or `$VAR` syntax, or is a bare `- KEY`** (sourced from `.env` file):
 
 ```bash
 cat "/path/to/.env"
-# Backend rewrites KEY=VALUE in the .env file
+# For KEY=${OTHER} (or KEY=$OTHER) the backend rewrites OTHER in the .env file (the variable the entry references).
+# Plain values ([A-Za-z0-9_./:@,+=%-] only) are written as is; anything else is single-quoted (OTHER='p$ss #1'),
+# which Compose reads literally. If the file sets OTHER more than once, the last line (the one Compose uses) is updated;
+# `export OTHER=...` and `OTHER = ...` lines are recognised.
 echo '<base64_encoded_content>' | base64 -d > "/path/to/.env"
 docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 ```
 
+**Refused (nothing is written, the error says what to edit by hand):**
+- An entry that is a YAML alias, or a key the map inherits through `<<` (adding it would hide the inherited value). Other keys of a map that has a `<<` are its own and can be edited; a service with `<<` can get a new `environment`/`labels` as long as the merged defaults do not define one.
+- A node that carries an anchor another service uses through an alias: the service itself, its `environment`/`labels` block, or the entry: "… is shared through anchor &name with other services; edit it by hand".
+- A value that mixes literal text or several variables (`KEY=jdbc://${HOST}:${PORT}`, "KEY mixes literal text or several variables (HOST, PORT)"): the error names only the referenced variables, never the value (it may hold a password).
+- A `.env` value containing a single quote or a backslash: no quoting reads it back the same in every Compose v2 version.
+- A `.env` variable whose current quoted value continues on the next lines: "VAR spans several lines in .env; edit it by hand".
+- A rewrite that, read back, would change anything other than the edited entry (for example a YAML 1.1 number like `mode: 0440` changing meaning): "Rewriting the compose file would change other settings too; nothing was written."
+
 > Files are always written via `base64 -d` pipe to avoid shell quoting issues with special characters.
+
+> **One action per stack at a time:** Update Tag, Update Env, the Managed toggle and Add Service hold an in-process lock per environment and stack directory (the compose file and its `.env`) from the first read to the end of `up` and any rollback. A second action on the same stack waits for the first to finish instead of working from a stale read. The lock only covers this Dockyard process; edits made by hand on the server meanwhile are not serialised. SSH commands are abandoned after 15 minutes by default ("Command timed out after 900s and was abandoned; check the server"); the check and `up` have their own waits (see the time limits below: 120s and 960s by default). The connection sends keepalives, so a hung `up --pull` cannot hold the lock forever.
+
+> **Time limits for the check and `up`:** these run under the server's own `timeout` (GNU coreutils): `timeout --kill-after=30s 60s docker compose ... config -q` and `timeout --kill-after=30s 900s docker compose ... up -d ...`, so the server itself stops a hung command. When that happens (exit 124 or 137) the files are rolled back as for any failed step and the error says "Exit 124: probably stopped by the server's Ns timeout" ("probably": a command killed for another reason, e.g. out of memory, can also exit 137). Dockyard waits 60s longer than the server limit; if the server still has not answered, it cannot know whether `up` finished, so it does **not** roll the files back: the error starts "Deploy outcome unknown" and says to check the stack and its files. The stack lock is released either way. A server without the `timeout` command fails these steps with "timeout: command not found" (nothing deployed, files restored).
+
+> **Validate and roll back (Update Tag, Update Env, Managed toggle, Add Service):** after writing, the backend runs `docker compose -f "/path/to/docker-compose.yml" config -q` before `up`. If that check or `up` fails, the files it wrote get their previous content back (a `.env` it created is removed) and the error is returned. A file whose content is no longer what this action wrote (another action changed it meanwhile) is left as is, and the error names it. Only files are rolled back: containers that `up` already recreated before it failed keep the new settings, so check the running stack. A `.env` counts as missing only when it does not exist and its directory exists and can be entered (decided by an exit code, not the text of an error message); a directory that is missing or not accessible is an error, not a missing file; a `.env` that exists but cannot be read, or a `.env` that is a symlink to a missing file, aborts the action before anything is written.
 
 ---
 
@@ -284,9 +303,16 @@ cat "/path/to/docker-compose.yml"
 #    New services get label: com.dockyard.managed=true
 echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
 
-# 3. Start the new service
+# 3. Check the whole file before starting anything
+docker compose -f "/path/to/docker-compose.yml" config -q
+
+# 4. Start the new service
 docker compose -f "/path/to/docker-compose.yml" up -d "new-service-name"
 ```
+
+If the check or `up` fails, the compose file gets its previous content back and the error is returned (see **Validate and roll back** under Update Environment Variable).
+
+A name that already exists in the stack is refused ("Service X already exists in this stack") instead of replacing that service. Environment values are literal (`$` is written as `$$`); the image and ports are written as typed, so `${REGISTRY}/app:${TAG}` stays a variable reference.
 
 ---
 
@@ -400,51 +426,39 @@ echo '<base64_of_new_content>' | base64 -d > "/path/to/file"
 
 ---
 
-### Updating an image tag in `docker-compose.yml`
+### How compose files are edited
 
-The backend uses the `js-yaml` library — it **never uses regex or sed** on the YAML.
+The backend edits compose files with the `yaml` package's Document API, parsed with **YAML 1.1** meanings like Docker Compose's go-yaml (`mode: 0440` is octal 288, `yes` is a boolean; go-yaml's lack of sexagesimal numbers is kept, so `- 8080:80` stays a string). It **never uses regex or sed** on the YAML.
 
-1. Read the full compose file with `cat`
-2. Parse it into a JavaScript object with `yaml.load()`
-3. Find the service by name in `doc.services`
-4. Rewrite `service.image`:
-   - The current image string is split on the **last colon** (`myrepo/backend:prod-13`)
-   - Everything before the last colon is kept, the new tag is appended: `myrepo/backend:prod-14`
-5. Serialize back to YAML with `yaml.dump()`
-6. Write back to the server via `base64 -d`
+- **Changing one value** (a tag, an existing `KEY=VALUE`, an existing label): only that scalar is replaced in the original text, keeping its quoting; every other byte of the file stays the same.
+- **Adding or removing an entry** (new env key, new label block, new service): the document is written back out. Comments, anchors and the file's indentation style are kept; a file with `\r\n` line endings keeps them.
+- **Before anything is written**, the new text is parsed again and compared with the edited document. If any other setting would read differently, the action is refused ("Rewriting the compose file would change other settings too; nothing was written").
+- Anchors, aliases and `<<` merges are only edited when no other service is affected (see the refusals under **Update Environment Variable**).
 
-Example — before:
+Example — updating `myrepo/backend:prod-13` to `prod-14` changes only the tag:
 ```yaml
 services:
   backend:
-    image: "myrepo/backend:prod-13"
-```
-After updating to `prod-14`:
-```yaml
-services:
-  backend:
-    image: "myrepo/backend:prod-14"
+    image: "myrepo/backend:prod-14"   # pinned   <- quoting and comment kept
 ```
 
 ---
 
-### Updating a tag stored in a `.env` variable
+### How `.env` files are edited
 
-When the compose image line contains `${VAR}` (e.g. `image: myrepo/backend:${BACKEND_TAG}`), the tag lives in a `.env` file next to the compose file.
+When the image or an environment entry references `${VAR}` / `$VAR`, the value lives in the `.env` next to the compose file, and the compose file is **not touched**.
 
-1. Read the `.env` file with `cat`
-2. Parse it into a key/value map (splits on `=`, skips blank lines and `#` comments)
-3. Overwrite the target key: `BACKEND_TAG=prod-14`
-4. Re-serialize: `KEY=VALUE\n` per line
-5. Write back via `base64 -d`
-6. The compose file itself is **not touched**
+1. Read it with one command: `cat` when it exists; when it does not and its directory exists and can be entered, it is created; any other case is an error
+2. Find the lines that set the variable (`VAR=`, `export VAR=`, `VAR = `); the last one is the one Compose uses and the one rewritten. If there is none, `VAR=value` is appended
+3. Write the value literally: plain values (`[A-Za-z0-9_./:@,+=%-]`) as is, anything else single-quoted (`VAR='p$ss #1'`); values with a single quote or a backslash are refused
+4. All other lines, comments and blank lines stay as they were; write back via `base64 -d`
 
 Example `.env` — before:
 ```
 BACKEND_TAG=prod-13
 FRONTEND_TAG=fe-22
 ```
-After:
+After updating the tag to `prod-14`:
 ```
 BACKEND_TAG=prod-14
 FRONTEND_TAG=fe-22
@@ -452,39 +466,23 @@ FRONTEND_TAG=fe-22
 
 ---
 
-### Updating an environment variable in `docker-compose.yml`
-
-1. Read the compose file, parse with `yaml.load()`
-2. Check the service's `environment` block:
-   - If the value for the key uses `${VAR}` syntax → edit the `.env` file instead (same flow as above)
-   - Otherwise → modify the `environment` array directly in the parsed object
-3. For array-style environments (`- KEY=VALUE`):
-   - Filter out any existing entry that starts with `KEY=`
-   - Push the new `KEY=VALUE` entry
-4. Serialize back with `yaml.dump()` and write via `base64 -d`
-5. Run `docker compose up -d "service-name"` to apply (no `--force-recreate` — Docker applies env changes on next up)
-
----
-
 ### Adding a new service to `docker-compose.yml`
 
-1. Read the compose file, parse with `yaml.load()`
-2. Append a new key under `doc.services` with the provided definition:
-   ```yaml
-   services:
-     new-service:
-       container_name: "new-service"
-       image: "myrepo/new-service:latest"
-       restart: "always"
-       labels:
-         com.dockyard.managed: "true"
-       ports:
-         - "8080:8080"
-       environment:
-         - KEY=VALUE
-   ```
-3. Serialize with `yaml.dump()` and write via `base64 -d`
-4. Run `docker compose up -d "new-service"` to start it
+A name that already exists is refused. Otherwise a new key is added under `services` (the rest of the file is kept as above):
+```yaml
+services:
+  new-service:
+    container_name: new-service
+    image: myrepo/new-service:latest
+    restart: always
+    labels:
+      com.dockyard.managed: "true"
+    ports:
+      - 8080:8080
+    environment:
+      - KEY=VALUE        # a `$` in VALUE is written as `$$`
+```
+Then `config -q` and `docker compose up -d "new-service"` (see **Validate and roll back**).
 
 ---
 
@@ -492,13 +490,13 @@ FRONTEND_TAG=fe-22
 
 | Operation | File(s) touched | How content is modified | Written via |
 |---|---|---|---|
-| Update tag (hardcoded) | `docker-compose.yml` | `yaml.load` → change `service.image` → `yaml.dump` | `echo base64 \| base64 -d >` |
-| Update tag (env var) | `.env` | Parse lines → update key → rejoin | `echo base64 \| base64 -d >` |
-| Update env var (inline) | `docker-compose.yml` | `yaml.load` → edit `environment` array → `yaml.dump` | `echo base64 \| base64 -d >` |
-| Update env var (env-file) | `.env` | Parse lines → update key → rejoin | `echo base64 \| base64 -d >` |
-| Add new service | `docker-compose.yml` | `yaml.load` → append to `services` → `yaml.dump` | `echo base64 \| base64 -d >` |
+| Update tag (hardcoded) | `docker-compose.yml` | the tag in the image scalar is replaced in place | `echo base64 \| base64 -d >` |
+| Update tag (env var) | `.env` | last `VAR=` line rewritten (or appended) | `echo base64 \| base64 -d >` |
+| Update env var (inline) | `docker-compose.yml` | entry replaced in place, or added (`$` → `$$`) | `echo base64 \| base64 -d >` |
+| Update env var (env-file) | `.env` | last `VAR=` line rewritten (or appended), quoted when needed | `echo base64 \| base64 -d >` |
+| Add new service | `docker-compose.yml` | service added under `services` | `echo base64 \| base64 -d >` |
 
-**Nothing uses `sed`, `awk`, `grep -i`, or in-place regex.** All YAML edits go through a proper parse → modify → serialize cycle to preserve the file structure.
+**Nothing uses `sed`, `awk`, `grep -i`, or in-place regex on the YAML.** `.env` lines are matched by variable name only.
 
 ---
 
@@ -524,6 +522,7 @@ dockyard/
 │       ├── git.js              # Git clone / fetch / checkout / spawn build
 │       ├── docker.js           # Parse docker compose ps + docker inspect output
 │       ├── compose.js          # Read & rewrite docker-compose.yml / .env files
+│       ├── stack-lock.js       # One compose/.env edit per stack directory at a time
 │       ├── history.js          # Write deploy history rows to SQLite
 │       └── notify.js           # Send webhook / email notifications
 ├── frontend/
