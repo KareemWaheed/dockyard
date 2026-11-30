@@ -1,0 +1,155 @@
+const assert = require('assert');
+const YAML = require('yaml');
+const { validateAddService, planAddService, MASK } = require('./add-service');
+const { extractTagVarName } = require('./compose');
+
+const read = (text) => YAML.parse(text, { version: '1.1' });
+const plan = (compose, env, def) => {
+  const err = validateAddService(def);
+  if (err) throw new Error(`invalid: ${err}`);
+  return planAddService(compose, env, def);
+};
+
+const stack = '# stage\nservices:\n  web:\n    image: web:1 # pinned\n';
+const SECRET = "p$ss #1";
+const stage = {
+  name: 'beta-backend',
+  image: '${IMAGE_HOST}/namaa-web-apis',
+  tag: 'stage-12',
+  environment: [
+    { key: 'SPRING_PROFILES_ACTIVE', value: 'stage', secret: false },
+    { key: 'PRICE', value: 'a$b', secret: false },
+    { key: 'DB_PASSWORD', value: SECRET, secret: true },
+  ],
+  traefik: {
+    hosts: 'beta.stage.namaa.io, origin.beta.stage.namaa.io',
+    pathPrefix: '/api/',
+    port: 9901,
+    middlewares: ['strip-api@file', 'body-limit@file', 'cors-open@file'], // any order in, fixed order out
+  },
+};
+
+// --- Full stage example: tag and secret in .env, Traefik labels as in the stage stacks.
+let p = plan(stack, 'IMAGE_HOST=registry.example:5000\n', stage);
+let svc = read(p.compose).services['beta-backend'];
+assert.deepStrictEqual(svc, {
+  container_name: 'beta-backend',
+  image: '${IMAGE_HOST}/namaa-web-apis:${TAG_BETA_BACKEND}',
+  restart: 'always',
+  labels: [
+    'com.dockyard.managed=true',
+    'traefik.enable=true',
+    'traefik.http.routers.beta-backend.rule=(Host(`beta.stage.namaa.io`) || Host(`origin.beta.stage.namaa.io`)) && PathPrefix(`/api/`)',
+    'traefik.http.routers.beta-backend.entrypoints=websecure',
+    'traefik.http.routers.beta-backend.tls=true',
+    'traefik.http.routers.beta-backend.middlewares=cors-open@file,body-limit@file,strip-api@file',
+    'traefik.http.services.beta-backend.loadbalancer.server.port=9901',
+  ],
+  environment: ['SPRING_PROFILES_ACTIVE=stage', 'PRICE=a$$b', 'DB_PASSWORD=${BETA_BACKEND_DB_PASSWORD}'],
+});
+assert.strictEqual(extractTagVarName(svc.image), 'TAG_BETA_BACKEND', 'Update Tag finds the tag variable of the new service');
+assert.ok(!p.compose.includes('p$ss') && !p.compose.includes('p$$ss'), 'secret not in the compose file');
+assert.ok(p.compose.startsWith('# stage\n') && p.compose.includes('web:1 # pinned'), 'rest of the file kept');
+assert.strictEqual(p.env, "IMAGE_HOST=registry.example:5000\nTAG_BETA_BACKEND=stage-12\nBETA_BACKEND_DB_PASSWORD='p$ss #1'\n");
+assert.deepStrictEqual(p.envLines, [
+  { name: 'TAG_BETA_BACKEND', line: 'TAG_BETA_BACKEND=stage-12', secret: false, reused: false },
+  { name: 'BETA_BACKEND_DB_PASSWORD', line: `BETA_BACKEND_DB_PASSWORD=${MASK}`, secret: true, reused: false },
+]);
+assert.ok(!JSON.stringify(p.envLines).includes('p$ss') && !p.block.includes('p$ss'), 'preview never carries the secret');
+assert.deepStrictEqual(read(p.block)['beta-backend'], svc, 'preview block is the service that is written');
+
+// --- No .env yet: it is created with the new lines only.
+p = plan(stack, null, stage);
+assert.strictEqual(p.env, "TAG_BETA_BACKEND=stage-12\nBETA_BACKEND_DB_PASSWORD='p$ss #1'\n");
+
+// --- Collisions: a variable set to another value is refused, never overwritten; the same value is reused.
+assert.throws(() => plan(stack, 'TAG_BETA_BACKEND=stage-11\n', stage), /TAG_BETA_BACKEND is already set in \.env to a different value/);
+assert.throws(
+  () => plan(stack, 'BETA_BACKEND_DB_PASSWORD=other\n', stage),
+  (err) => /BETA_BACKEND_DB_PASSWORD is already set/.test(err.message) && !err.message.includes('other') && !err.message.includes('p$ss'),
+  'secret collision names the variable only',
+);
+p = plan(stack, "TAG_BETA_BACKEND=stage-12\nBETA_BACKEND_DB_PASSWORD='p$ss #1'\n", stage);
+assert.strictEqual(p.env, null, 'nothing new for .env: it is not written');
+assert.deepStrictEqual(p.envLines.map((l) => l.reused), [true, true]);
+p = plan(stack, 'TAG_BETA_BACKEND=stage-12\n', stage);
+assert.strictEqual(p.env, "TAG_BETA_BACKEND=stage-12\nBETA_BACKEND_DB_PASSWORD='p$ss #1'\n", 'only the missing variable is added');
+
+// --- A value .env cannot hold is refused (same rule as Update Env), without echoing it.
+assert.throws(
+  () => plan(stack, '', { ...stage, environment: [{ key: 'DB_PASSWORD', value: "it's", secret: true }] }),
+  (err) => /BETA_BACKEND_DB_PASSWORD contains a single quote or a backslash/.test(err.message) && !err.message.includes("it's"),
+);
+
+// --- Duplicate service name (also through <<) and a router name another service uses.
+assert.throws(() => plan(stack, null, { ...stage, name: 'web' }), /Service web already exists in this stack/);
+const merged = 'x-base: &base\n  api: {image: a:1}\nservices:\n  <<: *base\n';
+assert.throws(() => plan(merged, null, { name: 'api', image: 'a', tag: '2' }), /Service api already exists in this stack/);
+const routed = 'services:\n  web:\n    image: web:1\n    labels:\n      - traefik.http.routers.api.rule=Host(`a.b`)\n';
+assert.throws(() => plan(routed, null, { name: 'api', image: 'a', tag: '1', traefik: { hosts: 'x.y', port: 80 } }), /Traefik router api is already used by service web/);
+assert.ok(plan(routed, null, { name: 'api', image: 'a', tag: '1' }), 'an internal service may share the name');
+
+// --- Internal service: no Traefik labels at all; restart and ports as given.
+p = plan(stack, null, { name: 'worker', image: 'reg/worker', tag: '3', restart: 'unless-stopped', ports: ['9000:9000'] });
+assert.deepStrictEqual(read(p.compose).services.worker, {
+  container_name: 'worker', image: 'reg/worker:${TAG_WORKER}', restart: 'unless-stopped',
+  labels: ['com.dockyard.managed=true'], ports: ['9000:9000'],
+});
+
+// --- Rule and middleware variants.
+const labelsOf = (traefik) => read(plan(stack, null, { name: 'app', image: 'a', tag: '1', traefik }).compose).services.app.labels;
+assert.deepStrictEqual(labelsOf({ hosts: ['one.example.com'], port: '8080', middlewares: [] }), [
+  'com.dockyard.managed=true',
+  'traefik.enable=true',
+  'traefik.http.routers.app.rule=Host(`one.example.com`)',
+  'traefik.http.routers.app.entrypoints=websecure',
+  'traefik.http.routers.app.tls=true',
+  'traefik.http.services.app.loadbalancer.server.port=8080',
+], 'no middlewares label when none is picked');
+assert.ok(labelsOf({ hosts: 'one.example.com', pathPrefix: '/x', port: 80, middlewares: ['gzip@file', 'body-limit@file'] }).includes(
+  'traefik.http.routers.app.middlewares=gzip@file,body-limit@file',
+));
+assert.ok(labelsOf({ hosts: 'one.example.com', pathPrefix: '/x', port: 80 }).includes('traefik.http.routers.app.rule=Host(`one.example.com`) && PathPrefix(`/x`)'));
+assert.ok(labelsOf({ hosts: 'a.example.com,b.example.com', port: 80 }).includes('traefik.http.routers.app.rule=Host(`a.example.com`) || Host(`b.example.com`)'));
+
+// --- Old request shape (literal image, env object) still works, all inline.
+p = plan(stack, null, { name: 'api', image: 'api:1', environment: { TZ: 'UTC' } });
+assert.strictEqual(read(p.compose).services.api.image, 'api:1');
+assert.deepStrictEqual(read(p.compose).services.api.environment, ['TZ=UTC']);
+assert.strictEqual(p.env, null);
+
+// --- Validation.
+const bad = (def, re) => assert.match(String(validateAddService(def)), re, JSON.stringify(def));
+const base = { name: 'app', image: 'reg/app', tag: '1' };
+bad({ ...base, name: 'a b' }, /Invalid service name/);
+bad({ ...base, tag: 'bad tag' }, /Invalid image tag/);
+bad({ ...base, tag: '-x' }, /Invalid image tag/);
+bad({ ...base, image: 'reg/app:1' }, /without a tag/);
+bad({ ...base, image: 'reg/app:${T}' }, /without a tag/);
+bad({ ...base, image: 'reg/app@sha256:abc' }, /without a tag/);
+assert.strictEqual(validateAddService({ ...base, image: 'reg.example:5000/app' }), null, 'registry port is not a tag');
+assert.strictEqual(validateAddService({ ...base, image: '${IMAGE_HOST}/app' }), null, 'variable registry is fine');
+bad({ ...base, environment: [{ key: '1X', value: '' }] }, /Invalid environment key/);
+bad({ ...base, environment: [{ key: 'A', value: '1' }, { key: 'A', value: '2' }] }, /given twice/);
+bad({ ...base, environment: [{ key: 'A', value: 'x\ny', secret: true }] }, /newline/);
+bad({ ...base, environment: [{ key: 'db.pass', value: 'x', secret: true }, { key: 'DB_PASS', value: 'y', secret: true }] }, /APP_DB_PASS, which another entry/);
+bad({ ...base, name: '1app', environment: [{ key: 'K', value: 'x', secret: true }] }, /starting with a digit/);
+assert.strictEqual(validateAddService({ ...base, name: '1app', environment: [{ key: 'K', value: 'x' }] }), null, 'inline values are fine for such a name');
+const tr = (traefik) => ({ ...base, traefik: { hosts: 'a.example.com', port: 80, ...traefik } });
+bad(tr({ hosts: '' }), /at least one host/);
+bad(tr({ hosts: 'a.example.com, bad_host' }), /invalid host bad_host/);
+bad(tr({ hosts: 'a.example.com`) || Host(`evil' }), /invalid host/);
+bad(tr({ hosts: '-a.example.com' }), /invalid host/);
+bad(tr({ port: 0 }), /1 to 65535/);
+bad(tr({ port: 65536 }), /1 to 65535/);
+bad(tr({ port: '80a' }), /1 to 65535/);
+bad(tr({ port: '' }), /1 to 65535/);
+bad(tr({ pathPrefix: 'api' }), /path prefix must start with \//);
+bad(tr({ pathPrefix: '/a`b' }), /path prefix/);
+bad(tr({ pathPrefix: '/${X}' }), /path prefix/);
+bad(tr({ middlewares: ['strip-api@file'] }), /needs a path prefix/);
+bad(tr({ middlewares: ['evil@file'] }), /unknown middleware/);
+bad({ ...tr({}), name: 'my.app' }, /cannot contain a dot/);
+assert.strictEqual(validateAddService(tr({ hosts: ['a.example.com', 'b.example.com'], pathPrefix: '/api/', port: '9901', middlewares: ['strip-api@file'] })), null);
+
+console.log('add-service planner tests passed');

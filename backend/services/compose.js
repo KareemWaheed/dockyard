@@ -516,15 +516,21 @@ function setManagedLabelInCompose(composeContent, serviceName, enabled) {
 }
 
 function appendService(composeContent, serviceDef) {
+  return insertService(composeContent, serviceDef.name, buildServiceObject(serviceDef));
+}
+
+// Adds `serviceObject` under `services` as `name`; a name that exists (or that the
+// `services` map gets through a `<<` merge) is refused rather than replaced.
+function insertService(composeContent, name, serviceObject) {
   const doc = parseComposeDoc(composeContent);
   const services = doc.get('services', true);
-  const node = doc.createNode(buildServiceObject(serviceDef));
+  const node = doc.createNode(serviceObject);
   // `services:` with no value parses as a null Scalar: same as a missing key.
-  if (services == null || (YAML.isScalar(services) && services.value == null)) doc.set('services', doc.createNode({ [serviceDef.name]: node }));
+  if (services == null || (YAML.isScalar(services) && services.value == null)) doc.set('services', doc.createNode({ [name]: node }));
   else if (YAML.isMap(services)) {
     // Also a service the `services` map gets through a `<<` merge.
-    if (services.has(serviceDef.name) || inheritsKey(doc, services, serviceDef.name)) throw new Error(`Service ${serviceDef.name} already exists in this stack`);
-    services.set(serviceDef.name, node);
+    if (services.has(name) || inheritsKey(doc, services, name)) throw new Error(`Service ${name} already exists in this stack`);
+    services.set(name, node);
   }
   else throw new Error('services in the compose file is not a map');
   return stringifyComposeDoc(doc, composeContent);
@@ -620,7 +626,13 @@ module.exports = {
   getServiceLabel,
   setManagedLabelInCompose,
   appendService,
+  insertService,
   buildServiceBlock,
+  parseComposeDoc,
+  composeToJS,
+  labelsToObject,
+  escapeComposeDollars,
+  envFileValue,
   validateEnvChanges,
   applyEnvChanges,
 };
