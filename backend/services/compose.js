@@ -306,17 +306,31 @@ function getServiceImage(composeContent, serviceName) {
   return image == null ? null : String(image);
 }
 
+// The service's own image node, refused when it is an alias or an anchor other services use:
+// a new tag (in the compose file or in the .env variable it names) would then be meant for
+// one service but reach the others too.
+function ownImageNode(doc, serviceName) {
+  const service = getServiceNode(doc, serviceName);
+  const node = service.get('image', true);
+  if (YAML.isAlias(node)) throw new Error(`image of ${serviceName} is a YAML alias; edit the anchored definition instead`);
+  refuseShared(doc, node, `image of ${serviceName}`);
+  return { service, node };
+}
+
+// For update-tag when the tag lives in .env: the same alias / shared-anchor refusals as an
+// edit of the image line itself.
+function assertImageTagEditable(composeContent, serviceName) {
+  ownImageNode(parseComposeDoc(composeContent), serviceName);
+}
+
 function updateImageInCompose(composeContent, serviceName, newTag) {
   // Replace the tag in the image line for the given service
   // Works for literal image lines: replaces everything after the last colon.
   // No `$` escaping here: the kept prefix may hold intended references (${REGISTRY}/app)
   // and the route only accepts tags made of [A-Za-z0-9_.-].
   const doc = parseComposeDoc(composeContent);
-  const service = getServiceNode(doc, serviceName);
-  const node = service.get('image', true);
-  if (YAML.isAlias(node)) throw new Error(`image of ${serviceName} is a YAML alias; edit the anchored definition instead`);
+  const { service, node } = ownImageNode(doc, serviceName);
   if (node == null && inheritsKey(doc, service, 'image')) throw new Error(`image of ${serviceName} is inherited through '<<'; edit it by hand`);
-  refuseShared(doc, node, `image of ${serviceName}`);
   const currentImage = YAML.isScalar(node) ? node.value : undefined;
   if (typeof currentImage !== 'string') throw new Error(`Cannot parse image line: ${currentImage}`);
   const colonIdx = literalTagColon(currentImage);
@@ -595,6 +609,7 @@ module.exports = {
   parseEnvFile,
   stringifyEnvFile,
   getServiceImage,
+  assertImageTagEditable,
   updateImageInCompose,
   updateEnvVar,
   readEnvVar,

@@ -150,6 +150,20 @@ server.listen(0, async () => {
     assert.deepStrictEqual(calls.writes, [], 'nothing written after a failed .env read');
     assert.strictEqual(files['/srv/app/.env'], 'TAG=1.0\nSECRET=keep\n');
 
+    // A .env-backed tag on an aliased image, or on an anchored image another service uses,
+    // is refused like an edit of the image line: nothing is written.
+    for (const [compose, message] of [
+      ['services:\n  other:\n    image: &img app:${TAG}\n  web:\n    image: *img\n', /image of web is a YAML alias/],
+      ['services:\n  web:\n    image: &img app:${TAG}\n  other:\n    image: *img\n', /image of web is shared through anchor &img with other services; edit it by hand/],
+    ]) {
+      files['/srv/app/docker-compose.yml'] = compose;
+      calls.exec.length = 0; calls.writes.length = 0;
+      rn = await post(port, { ...base, newTag: '3.0' });
+      assert.strictEqual(rn.status, 500);
+      assert.match((await rn.json()).error, message);
+      assert.deepStrictEqual(calls.writes, [], 'nothing written');
+    }
+
     console.log('update-tag route tests passed');
   } catch (err) {
     console.error(err);

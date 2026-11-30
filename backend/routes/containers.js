@@ -1,7 +1,7 @@
 const router = require('express').Router();
 const db = require('../db');
 const { connect, exec, readFile, writeFile } = require('../services/ssh');
-const { detectMode, getServiceImage, extractTagVarName, literalTagColon, updateImageInCompose, updateEnvVar, readEnvVar, addEnvVarToCompose, setManagedLabelInCompose, validateEnvChanges, applyEnvChanges } = require('../services/compose');
+const { detectMode, getServiceImage, assertImageTagEditable, extractTagVarName, literalTagColon, updateImageInCompose, updateEnvVar, readEnvVar, addEnvVarToCompose, setManagedLabelInCompose, validateEnvChanges, applyEnvChanges } = require('../services/compose');
 const { parseVersionInfo } = require('../services/docker');
 const { setNote } = require('../notes');
 const { getNote } = require('../notes');
@@ -220,6 +220,7 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
 
       let file;
       if (mode === 'env') {
+        assertImageTagEditable(composeContent, serviceName);
         const varName = extractTagVarName(imageLine);
         const envPath = path.join(path.dirname(stackPath), '.env');
         const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
