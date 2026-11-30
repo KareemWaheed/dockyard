@@ -37,5 +37,24 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
   );
   await assert.rejects(exec(fakeConn({ code: 2 }), 'x'), (err) => err.exitCode === 2);
 
+  // A command that never finishes is abandoned after the timeout: the stream is closed and
+  // the call rejects, so nothing waiting on it (the stack lock) hangs forever.
+  let closed = 0;
+  const hung = {
+    exec(_command, cb) {
+      const stream = new EventEmitter();
+      stream.stderr = new EventEmitter();
+      stream.close = () => { closed += 1; setImmediate(() => stream.emit('close', null)); };
+      cb(null, stream);
+    },
+  };
+  const started = Date.now();
+  await assert.rejects(exec(hung, 'docker compose up -d --pull always', { timeoutMs: 50 }), (err) => /timed out after 50ms and was abandoned/.test(err.message) && !err.message.includes('docker'));
+  assert.ok(Date.now() - started < 2000, 'rejected promptly');
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(closed, 1, 'stream closed once');
+  // The default is generous (15 minutes).
+  assert.strictEqual(require('./ssh').DEFAULT_EXEC_TIMEOUT_MS, 15 * 60 * 1000);
+
   console.log('ssh exec tests passed');
 })().catch((err) => { console.error(err); process.exit(1); });

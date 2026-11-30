@@ -14,6 +14,9 @@ function buildConnectConfig(sshCfg) {
     port: 22,
     username: sshCfg.username,
     readyTimeout: 10000,
+    // Notice a dead connection (about a minute) instead of waiting on it forever.
+    keepaliveInterval: 15000,
+    keepaliveCountMax: 4,
   };
   if (sshCfg.privateKeyPath) {
     const keyPath = path.isAbsolute(sshCfg.privateKeyPath)
@@ -52,10 +55,20 @@ function connect(env, serverCfg) {
   });
 }
 
-function exec(conn, command) {
+// A command that has not finished after this long is abandoned, so a hung
+// `up --pull` cannot hold the stack lock forever. Override per call with { timeoutMs }.
+const DEFAULT_EXEC_TIMEOUT_MS = 15 * 60 * 1000;
+
+function exec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
     conn.exec(command, (err, stream) => {
       if (err) return reject(err);
+      let settled = false;
+      const timer = setTimeout(() => {
+        settled = true;
+        try { stream.close(); } catch { /* already gone */ }
+        reject(new Error(`Command timed out after ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`} and was abandoned; check the server`));
+      }, timeoutMs);
       // Keep the raw bytes and decode once: a multibyte UTF-8 character split across
       // two chunks would be corrupted if each chunk were decoded on its own.
       const out = [];
@@ -63,6 +76,9 @@ function exec(conn, command) {
       stream.on('data', (d) => out.push(Buffer.from(d)));
       stream.stderr.on('data', (d) => errOut.push(Buffer.from(d)));
       stream.on('close', (code) => {
+        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
         const stdout = Buffer.concat(out).toString('utf8');
         const stderr = Buffer.concat(errOut).toString('utf8');
         if (code !== 0) {
@@ -93,4 +109,4 @@ function disconnect(env) {
   }
 }
 
-module.exports = { connect, exec, readFile, writeFile, disconnect };
+module.exports = { DEFAULT_EXEC_TIMEOUT_MS, connect, exec, readFile, writeFile, disconnect };
