@@ -257,8 +257,8 @@ try {
 try {
   db.exec("ALTER TABLE compose_stacks ADD COLUMN position INTEGER");
 } catch {}
-// Compose project of the stack (from its containers' label, or resolved for a manual row);
-// compose commands pass it as `-p` so a stack started with `-p` is addressed correctly.
+// Compose project of a detected (auto) stack, from its containers' label; its compose commands
+// pass it as `-p` so a stack started with `-p` is addressed correctly. Unused for manual rows.
 try {
   db.exec("ALTER TABLE compose_stacks ADD COLUMN project TEXT");
 } catch {}
