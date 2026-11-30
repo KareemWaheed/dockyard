@@ -66,7 +66,7 @@ server.listen(0, async () => {
     const body = await r.text();
     assert.strictEqual(r.status, 200, body);
     assert.deepStrictEqual(JSON.parse(body), { ok: true });
-    assert.deepStrictEqual(calls.exec, [`docker compose -f '${STACK}' config -q`, `docker compose -f '${STACK}' up -d 'api'`]);
+    assert.deepStrictEqual(calls.exec, [`timeout --kill-after=30s 60s docker compose -f '${STACK}' config -q`, `timeout --kill-after=30s 900s docker compose -f '${STACK}' up -d 'api'`]);
     const out = yaml.load(files[STACK]);
     assert.strictEqual(out.services.web.image, 'app:1', 'existing service kept');
     assert.deepStrictEqual(out.services.api, {

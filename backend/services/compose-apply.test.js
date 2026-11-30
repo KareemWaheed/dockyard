@@ -9,14 +9,18 @@ function fakeRemote(initial, { failOn = [], failWrite = null, failRestore = fals
   const log = [];
   let writes = 0;
   let writeFailed = false;
-  const exec = async (_conn, cmd) => {
+  const waits = []; // the local wait (timeoutMs) each command was given
+  const exec = async (_conn, cmd, opts) => {
     log.push(cmd);
+    waits.push(opts?.timeoutMs);
+    const custom = failOn.find((f) => typeof f === 'object' && cmd.includes(f.match));
+    if (custom) throw Object.assign(new Error(custom.message), custom.props);
     const probe = /^test -e '(.+)'$/.exec(cmd); // readOptionalFile: exit 1 when missing
     if (probe) { if (probe[1] in files) return ''; throw Object.assign(new Error('Command failed (exit 1): '), { exitCode: 1 }); }
     const rm = /^rm -f '(.+)'$/.exec(cmd);
     if (rm) { delete files[rm[1]]; return ''; }
     if (onCheck && cmd.includes('config -q')) onCheck(files);
-    const hit = failOn.find((s) => cmd.includes(s));
+    const hit = failOn.find((s) => typeof s === 'string' && cmd.includes(s));
     if (hit) throw new Error(`Command failed (exit 1): ${hit} error`);
     return '';
   };
@@ -31,7 +35,7 @@ function fakeRemote(initial, { failOn = [], failWrite = null, failRestore = fals
     if (failRestore && writes > 1) throw new Error('connection lost');
     files[p] = content;
   };
-  return { files, log, ssh: { conn: {}, exec, readFile, writeFile } };
+  return { files, log, waits, ssh: { conn: {}, exec, readFile, writeFile } };
 }
 
 const DC = 'docker compose';
@@ -59,8 +63,40 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
   // success: write, validate, up — in that order
   let r = fakeRemote({ [STACK]: 'old' });
   await applyComposeChange(r.ssh, { ...base, files: [{ path: STACK, previous: 'old', next: 'new' }] });
-  assert.deepStrictEqual(r.log, [`write ${STACK}`, `${DC} -f '${STACK}' config -q`, `${DC} -f '${STACK}' up -d 'web'`]);
+  // The server's own `timeout` stops them; the local wait is 60s longer than that.
+  assert.deepStrictEqual(r.log, [
+    `write ${STACK}`,
+    `timeout --kill-after=30s 60s ${DC} -f '${STACK}' config -q`,
+    `timeout --kill-after=30s 900s ${DC} -f '${STACK}' up -d 'web'`,
+  ]);
+  assert.deepStrictEqual(r.waits, [120000, 960000]);
   assert.strictEqual(r.files[STACK], 'new');
+
+  // up killed by the server's timeout (exit 124 or 137): files restored, message says so.
+  for (const exitCode of [124, 137]) {
+    r = fakeRemote({ [STACK]: 'old' }, { failOn: [{ match: ' up -d', message: `Command failed (exit ${exitCode}): `, props: { exitCode } }] });
+    await assert.rejects(
+      applyComposeChange(r.ssh, { ...base, upSeconds: 300, files: [{ path: STACK, previous: 'old', next: 'new' }] }),
+      (err) => /^Deploy failed: It was stopped on the server after 300s \(timeout\)\./.test(err.message) && /previous files were restored/.test(err.message),
+    );
+    assert.strictEqual(r.files[STACK], 'old', `exit ${exitCode}: restored`);
+    assert.ok(r.log.includes(`timeout --kill-after=30s 300s ${DC} -f '${STACK}' up -d 'web'`));
+  }
+  // config -q killed by the server's timeout: restored, nothing deployed.
+  r = fakeRemote({ [STACK]: 'old' }, { failOn: [{ match: 'config -q', message: 'Command failed (exit 124): ', props: { exitCode: 124 } }] });
+  await assert.rejects(
+    applyComposeChange(r.ssh, { ...base, files: [{ path: STACK, previous: 'old', next: 'new' }] }),
+    (err) => /nothing was deployed: It was stopped on the server after 60s \(timeout\)/.test(err.message),
+  );
+  assert.strictEqual(r.files[STACK], 'old');
+  // No answer at all within the local wait: the outcome of up is unknown, so the files are
+  // left as written and the error says to check the stack.
+  r = fakeRemote({ [STACK]: 'old' }, { failOn: [{ match: ' up -d', message: 'Command timed out after 960s and was abandoned; check the server', props: { timedOut: true } }] });
+  await assert.rejects(
+    applyComposeChange(r.ssh, { ...base, files: [{ path: STACK, previous: 'old', next: 'new' }] }),
+    (err) => /^Deploy outcome unknown: the server did not answer within 960s/.test(err.message) && /left as written \(not rolled back\); check the stack/.test(err.message),
+  );
+  assert.strictEqual(r.files[STACK], 'new', 'not restored when the outcome is unknown');
 
   // config -q fails: both files restored, up never runs, .env that did not exist is removed
   r = fakeRemote({ [STACK]: 'old' }, { failOn: ['config -q'] });

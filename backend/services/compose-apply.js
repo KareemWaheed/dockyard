@@ -20,8 +20,20 @@ async function readOptionalFile({ exec, readFile }, conn, remotePath) {
 // A file whose content is no longer what this call wrote (another action changed it
 // meanwhile) is left as is, so a stale snapshot never erases a later edit.
 // files: [{ path, previous, next }], previous === null means "did not exist".
-async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, files, upArgs }) {
+//
+// Time limits: `config -q` and `up` run under the server's own `timeout` (coreutils), so the
+// server kills them after checkSeconds / upSeconds; exit 124 or 137 means that happened and
+// the files are restored as for any failed step. The local SSH wait is 60s longer. If even
+// that expires during `up`, nobody knows whether `up` finished, so the files are left as
+// written (not restored) and the error says to check the stack; the caller still releases
+// the stack lock, since holding it forever would be worse.
+const TIMEOUT_EXIT_CODES = [124, 137];
+
+async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, files, upArgs, checkSeconds = 60, upSeconds = 900 }) {
   const compose = `${dc} -f ${shellQuote(stackPath)}`;
+  const limited = (seconds, cmd) => `timeout --kill-after=30s ${seconds}s ${cmd}`;
+  const localWait = (seconds) => ({ timeoutMs: (seconds + 60) * 1000 });
+  const killedNote = (err, seconds) => (TIMEOUT_EXIT_CODES.includes(err.exitCode) ? `It was stopped on the server after ${seconds}s (timeout). ` : '');
   const written = []; // { file, done }: done is false while (or if) the write itself fails
 
   const restore = async () => {
@@ -60,15 +72,19 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
   }
 
   try {
-    await exec(conn, `${compose} config -q`);
+    await exec(conn, limited(checkSeconds, `${compose} config -q`), localWait(checkSeconds));
   } catch (err) {
-    throw new Error(`Compose file check failed, nothing was deployed: ${err.message} ${await restore()}`);
+    // `config -q` changes nothing, so even an unanswered check is safe to roll back.
+    throw new Error(`Compose file check failed, nothing was deployed: ${killedNote(err, checkSeconds)}${err.message} ${await restore()}`);
   }
 
   try {
-    await exec(conn, `${compose} up -d ${upArgs}`);
+    await exec(conn, limited(upSeconds, `${compose} up -d ${upArgs}`), localWait(upSeconds));
   } catch (err) {
-    throw new Error(`Deploy failed: ${err.message} ${await restore()} Only files are rolled back: containers already recreated by up keep the new settings; check the running stack.`);
+    if (err.timedOut) {
+      throw new Error(`Deploy outcome unknown: the server did not answer within ${upSeconds + 60}s, so up may still be running or may have finished. The files were left as written (not rolled back); check the stack and its files.`);
+    }
+    throw new Error(`Deploy failed: ${killedNote(err, upSeconds)}${err.message} ${await restore()} Only files are rolled back: containers already recreated by up keep the new settings; check the running stack.`);
   }
 }
 
