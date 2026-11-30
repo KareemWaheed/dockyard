@@ -40,8 +40,10 @@ async function readOptionalFile({ exec }, conn, remotePath) {
 // the stack lock, since holding it forever would be worse.
 const TIMEOUT_EXIT_CODES = [124, 137];
 
-async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, files, upArgs, checkSeconds = 60, upSeconds = 900 }) {
-  const compose = `${dc} -f ${shellQuote(stackPath)}`;
+async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, project, files, upArgs, checkSeconds = 60, upSeconds = 900 }) {
+  // `project` (the stack's compose project, when known) is passed as -p: a stack started with
+  // -p resolves to another project without it.
+  const compose = `${dc}${project ? ` -p ${shellQuote(project)}` : ''} -f ${shellQuote(stackPath)}`;
   const limited = (seconds, cmd) => `timeout --kill-after=30s ${seconds}s ${cmd}`;
   const localWait = (seconds) => ({ timeoutMs: (seconds + 60) * 1000 });
   // 124/137 is what `timeout` returns after killing the command, but a command killed for another

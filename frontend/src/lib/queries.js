@@ -82,6 +82,7 @@ export function useContainerAction(env) {
     mutationFn: ({ container, endpoint, body }) =>
       containerAction(env, container.name, endpoint, {
         stackPath: container.stackPath,
+        stackId: container.stackId,
         serviceName: container.serviceName || container.name,
         stackName: container.stackName || '',
         ...body,

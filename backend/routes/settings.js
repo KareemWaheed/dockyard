@@ -5,13 +5,19 @@ const { exportConfig, importConfig } = require("../services/backup");
 const { encrypt, decryptField } = require("../encryption");
 const { isValidComposeCmd, isValidProjectKey, isValidEnvKey, INVALID_COMPOSE_CMD } = require('../services/validate');
 
+const path = require("path").posix;
+const { rowKey, filesKey } = require("../services/stacks");
+const { rowHasContainers } = require("../services/stack-presence");
+
 const SENSITIVE_FIELDS = ["ssh_password", "ssh_key_content", "ssh_passphrase"];
 
 // ─── Servers ────────────────────────────────────────────────────────────────
 
 router.get("/servers", (req, res) => {
   const servers = db.prepare("SELECT * FROM servers").all();
-  const stacks = db.prepare("SELECT * FROM compose_stacks").all();
+  const stacks = db
+    .prepare("SELECT * FROM compose_stacks ORDER BY position IS NULL, position, id")
+    .all();
   const result = servers.map((s) => ({
     ...s,
     ssh_password: decryptField(s.ssh_password),
@@ -49,7 +55,7 @@ router.post("/servers", (req, res) => {
   if (docker_compose_cmd != null && docker_compose_cmd !== '' && !isValidComposeCmd(docker_compose_cmd)) {
     return res.status(400).json({ error: INVALID_COMPOSE_CMD });
   }
-  const info = db
+  const create = db.transaction(() => db
     .prepare(
       `
     INSERT INTO servers (env_key, name, host, ssh_username, ssh_password, ssh_key_path,
@@ -70,15 +76,90 @@ router.post("/servers", (req, res) => {
       docker_compose_cmd ?? "docker compose",
       aws_sg_id ?? null,
       maintenance_flag_path ?? null,
-    );
-  const serverId = info.lastInsertRowid;
-  for (const stack of stacks || []) {
-    db.prepare(
-      "INSERT INTO compose_stacks (server_id, name, path, version_info_json) VALUES (?, ?, ?, ?)",
-    ).run(serverId, stack.name, stack.path, JSON.stringify(stack.versionInfo || {}));
+    ));
+  let serverId;
+  try {
+    db.transaction(() => {
+      serverId = create().lastInsertRowid;
+      upsertStacks(Number(serverId), stacks || []);
+    })();
+  } catch (err) {
+    if (err instanceof StackConflict) return res.status(400).json({ error: err.message });
+    throw err;
   }
   res.json({ id: serverId });
 });
+
+// Saves a server's stack rows from Settings.
+//   - Entries with an id update that row; then entries without one update the manual row with
+//     the same (normalised) path, else insert a manual row. Ids stay stable; the payload order becomes
+//     `position`. A detected (auto) row keeps its path: it is the file list its containers carry.
+//   - Only rows the client knew about are deleted: a manual row listed in `knownIds` (the ids the
+//     form loaded) and missing from the payload, or any row in `deletedIds`. A row the poll
+//     detected after the form was opened is never deleted by a stale save. A detected row in
+//     `deletedIds` that the latest containers poll (services/stack-presence.js) saw with
+//     containers, or with no poll in the last two minutes, is hidden instead, unless a manual
+//     entry of this save takes its compose file (detected -> manual in one save): then it is
+//     deleted, since the manual stack now owns those containers.
+//   - Two entries for one path are refused (StackConflict).
+class StackConflict extends Error {}
+function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {}) {
+  const existing = db.prepare("SELECT * FROM compose_stacks WHERE server_id = ? ORDER BY id").all(serverId);
+  const byId = new Map(existing.map((r) => [r.id, r]));
+  const known = new Set(knownIds.map(Number));
+  const deleted = new Set(deletedIds.map(Number));
+  const update = db.prepare(
+    "UPDATE compose_stacks SET name = ?, path = ?, version_info_json = ?, hidden = ?, position = ? WHERE id = ?",
+  );
+  const insert = db.prepare(
+    "INSERT INTO compose_stacks (server_id, name, path, version_info_json, hidden, position, auto) VALUES (?, ?, ?, ?, ?, ?, 0)",
+  );
+  const remove = db.prepare("DELETE FROM compose_stacks WHERE id = ?");
+  const hide = db.prepare("UPDATE compose_stacks SET hidden = 1 WHERE id = ?");
+  const manualKey = (p) => path.normalize(String(p || "").trim());
+
+  db.transaction(() => {
+    const target = new Array(stacks.length); // payload index -> existing row
+    const kept = new Set();
+    stacks.forEach((stack, i) => {
+      const row = stack.id != null ? byId.get(Number(stack.id)) : undefined;
+      if (row && !kept.has(row.id)) { target[i] = row; kept.add(row.id); }
+    });
+    stacks.forEach((stack, i) => {
+      if (target[i] || stack.id != null || !stack.path) return;
+      const key = manualKey(stack.path);
+      const row = existing.find((r) => !r.auto && !kept.has(r.id) && !deleted.has(r.id) && rowKey(r) === key);
+      if (row) { target[i] = row; kept.add(row.id); }
+    });
+
+    const keys = new Map(); // rowKey -> stack name, to refuse duplicates (a manual file, a detected files+project)
+    const claim = (key, name) => {
+      if (keys.has(key)) throw new StackConflict(`Two stacks use the same compose file: ${key}`);
+      keys.set(key, name);
+    };
+    stacks.forEach((stack, i) => {
+      const row = target[i];
+      const viJson = JSON.stringify(stack.versionInfo || {});
+      const hidden = stack.hidden ? 1 : 0;
+      if (row) {
+        const rowPath = row.auto ? row.path : stack.path;
+        claim(row.auto ? rowKey(row) : manualKey(rowPath), stack.name);
+        update.run(stack.name || row.name, rowPath, viJson, hidden, i, row.id);
+      } else {
+        claim(manualKey(stack.path), stack.name);
+        insert.run(serverId, stack.name, stack.path, viJson, hidden, i);
+      }
+    });
+    for (const r of existing) {
+      if (kept.has(r.id)) continue;
+      if (deleted.has(r.id) && r.auto && !keys.has(filesKey(r)) && rowHasContainers(serverId, r.id) !== false) {
+        // Still has containers (or no recent poll says otherwise): it would be detected again.
+        hide.run(r.id);
+      } else if (deleted.has(r.id) || (known.has(r.id) && !r.auto)) remove.run(r.id);
+      else if (keys.has(rowKey(r))) throw new StackConflict(`Two stacks use the same compose file: ${rowKey(r)}`);
+    }
+  })();
+}
 
 router.put("/servers/:id", (req, res) => {
   const { id } = req.params;
@@ -94,37 +175,40 @@ router.put("/servers/:id", (req, res) => {
     aws_sg_id,
     maintenance_flag_path,
     stacks,
+    knownIds,
+    deletedIds,
   } = req.body;
   if (docker_compose_cmd != null && docker_compose_cmd !== '' && !isValidComposeCmd(docker_compose_cmd)) {
     return res.status(400).json({ error: INVALID_COMPOSE_CMD });
   }
-  db.prepare(
-    `
-    UPDATE servers SET name=?, host=?, ssh_username=?, ssh_password=?, ssh_key_path=?,
-      ssh_key_content=?, ssh_passphrase=?, docker_compose_cmd=?, aws_sg_id=?,
-      maintenance_flag_path=? WHERE id=?
-  `,
-  ).run(
-    name,
-    host,
-    ssh_username,
-    encrypt(ssh_password ?? null),
-    ssh_key_path ?? null,
-    encrypt(ssh_key_content ?? null),
-    encrypt(ssh_passphrase ?? null),
-    docker_compose_cmd ?? "docker compose",
-    aws_sg_id ?? null,
-    maintenance_flag_path ?? null,
-    id,
-  );
-  // Replace stacks
-  if (stacks !== undefined) {
-    db.prepare("DELETE FROM compose_stacks WHERE server_id = ?").run(id);
-    for (const stack of stacks) {
-      db.prepare(
-        "INSERT INTO compose_stacks (server_id, name, path, version_info_json) VALUES (?, ?, ?, ?)",
-      ).run(id, stack.name, stack.path, JSON.stringify(stack.versionInfo || {}));
-    }
+  // One transaction: a refused stack list leaves the server unchanged too.
+  const save = db.transaction(() => {
+    db.prepare(
+      `
+      UPDATE servers SET name=?, host=?, ssh_username=?, ssh_password=?, ssh_key_path=?,
+        ssh_key_content=?, ssh_passphrase=?, docker_compose_cmd=?, aws_sg_id=?,
+        maintenance_flag_path=? WHERE id=?
+    `,
+    ).run(
+      name,
+      host,
+      ssh_username,
+      encrypt(ssh_password ?? null),
+      ssh_key_path ?? null,
+      encrypt(ssh_key_content ?? null),
+      encrypt(ssh_passphrase ?? null),
+      docker_compose_cmd ?? "docker compose",
+      aws_sg_id ?? null,
+      maintenance_flag_path ?? null,
+      id,
+    );
+    if (stacks !== undefined) upsertStacks(Number(id), stacks, { knownIds, deletedIds });
+  });
+  try {
+    save();
+  } catch (err) {
+    if (err instanceof StackConflict) return res.status(400).json({ error: err.message });
+    throw err;
   }
   // Drop cached SSH connection so next request reconnects
   const server = db.prepare("SELECT env_key FROM servers WHERE id = ?").get(id);

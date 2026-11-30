@@ -93,9 +93,10 @@ function importConfig(db, payload) {
           ssh_passphrase: encrypt(row.ssh_passphrase || null),
         });
       for (const st of stacks || []) {
+        // Older backups have only name and path.
         db.prepare(
-          "INSERT INTO compose_stacks (server_id, name, path) VALUES (?, ?, ?)"
-        ).run(sid, st.name, st.path);
+          "INSERT INTO compose_stacks (server_id, name, path, version_info_json, auto, hidden, position) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        ).run(sid, st.name, st.path, st.version_info_json || "{}", st.auto ? 1 : 0, st.hidden ? 1 : 0, st.position ?? null);
       }
     }
 

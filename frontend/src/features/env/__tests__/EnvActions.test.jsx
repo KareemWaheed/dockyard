@@ -13,7 +13,7 @@ beforeEach(() => {
     { env_key: 'stage', maintenance_flag_path: '/tmp/m' },
     { env_key: 'prod', maintenance_flag_path: '/tmp/m' },
   ]);
-  api.fetchContainers.mockResolvedValue({ stacks: [{ name: 'Main', path: '/m', containers: [c('web'), c('api'), c('worker')] }], standalone: [] });
+  api.fetchContainers.mockResolvedValue({ stacks: [{ id: 1, name: 'Main', path: '/m', containers: [c('web'), c('api'), c('worker')] }], standalone: [] });
   api.getMaintenance.mockResolvedValue({ enabled: false, configured: true });
   api.setMaintenance.mockResolvedValue({ ok: true, enabled: true });
   api.containerAction.mockResolvedValue({ ok: true });
@@ -62,6 +62,6 @@ describe('environment actions', () => {
     api.addService.mockResolvedValueOnce({ ok: true, preview: { yaml: 'cache:\n  image: redis:${TAG_CACHE}\n', env: [] } });
     await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
     await user.click(await within(dialog).findByRole('button', { name: 'Create service' }));
-    await waitFor(() => expect(api.addService).toHaveBeenLastCalledWith('stage', 0, { name: 'cache', image: 'redis', tag: '7', ports: [], environment: [], restart: 'always' }));
+    await waitFor(() => expect(api.addService).toHaveBeenLastCalledWith('stage', 'id:1', { name: 'cache', image: 'redis', tag: '7', ports: [], environment: [], restart: 'always' }));
   });
 });

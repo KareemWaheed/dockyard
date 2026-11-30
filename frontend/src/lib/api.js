@@ -538,8 +538,8 @@ export async function fetchDeploySuggestions(env, service, { image = "", current
   return r.json();
 }
 
-export function fetchVersionInfo(env, containerName, { stackPath, serviceName }) {
-  return containerAction(env, containerName, "version-info", { stackPath, serviceName });
+export function fetchVersionInfo(env, containerName, { stackPath, stackId, serviceName }) {
+  return containerAction(env, containerName, "version-info", { stackPath, stackId, serviceName });
 }
 
 // Single build run with full log — throws Error with .status (404 when missing)

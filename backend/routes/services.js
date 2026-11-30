@@ -9,20 +9,29 @@ const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const { readOptionalFile, applyComposeChange } = require('../services/compose-apply');
 const { rejectDisabledEnv } = require('../services/server-enabled');
 const { withStackLock, stackLockKey } = require('../services/stack-lock');
+const { resolveStackRef, isMultiFile, rowFiles, composeProject } = require('../services/stacks');
 
 router.param('env', rejectDisabledEnv);
 
-// The one place a stack is looked up from the URL (by index, in insertion order).
+// The one place a stack is looked up from the URL: `id:<n>`, an absolute path, or an index.
 function findStack(server, stackRef) {
-  const stacks = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
-  return stacks[parseInt(stackRef)];
+  return resolveStackRef(db, server.id, stackRef);
 }
 
-// The other configured compose files in the same directory: they read the same .env.
-function sameDirStacks(server, stack) {
-  const dir = path.dirname(path.normalize(stack.path));
-  return db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id)
-    .filter((s) => s.id !== stack.id && path.dirname(path.normalize(s.path)) === dir);
+// The other compose files that read the same .env: every file of every other stack row of this
+// server (manual or detected; all files of a detected multi-file row) that has a file in this
+// stack's directory. Each file once, never the stack's own.
+function sameDirFiles(server, stack) {
+  const own = path.normalize(stack.path);
+  const dir = path.dirname(own);
+  const files = new Set();
+  for (const row of db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? ORDER BY id').all(server.id)) {
+    if (row.id === stack.id) continue;
+    const rowPaths = rowFiles(row).map((f) => path.normalize(f));
+    if (!rowPaths.some((f) => path.dirname(f) === dir)) continue;
+    rowPaths.filter((f) => f !== own).forEach((f) => files.add(f));
+  }
+  return [...files];
 }
 
 // Secrets must not land in a .env other users can read. Returns null when the existing .env
@@ -48,7 +57,7 @@ async function privateEnvMode(conn, envPath, fix) {
   return mode;
 }
 
-// POST /api/services/:env/:stackIdx
+// POST /api/services/:env/:stackRef — `id:<n>`, an absolute path, or an index (rows in id order)
 // body: { name, image, tag?, ports, restart, environment, traefik?, dryRun? }
 //   environment: [{ key, value, secret }] (secret rows go to .env) or the old { KEY: value } form (all inline)
 //   traefik: { hosts, pathPrefix?, port, middlewares[] } or absent for an internal service
@@ -60,6 +69,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
 
   const stack = findStack(server, stackIdx);
   if (!stack) return res.status(404).json({ error: 'Stack not found' });
+  if (isMultiFile(stack)) return res.status(400).json({ error: `This stack uses several compose files (${rowFiles(stack).join(', ')}); Dockyard only edits single-file stacks. Edit it by hand.` });
 
   const serverCfg = {
     host: server.host,
@@ -89,11 +99,11 @@ router.post('/:env/:stackIdx', async (req, res) => {
       const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
       // Every compose file of this directory reads the .env: an unreadable one is not guessed at.
       const siblings = [];
-      for (const s of sameDirStacks(server, stack)) {
+      for (const file of sameDirFiles(server, stack)) {
         try {
-          siblings.push({ path: s.path, content: await readFile(conn, s.path) });
+          siblings.push({ path: file, content: await readFile(conn, file) });
         } catch (err) {
-          throw new Error(`Cannot read ${s.path}, which shares this stack's .env, so nothing was written: ${err.message}`);
+          throw new Error(`Cannot read ${file}, which shares this stack's .env, so nothing was written: ${err.message}`);
         }
       }
       const composeDir = path.dirname(path.normalize(stack.path));
@@ -114,7 +124,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
       const files = [{ path: stack.path, previous: p.composeContent, next: p.compose }];
       if (p.env !== null) files.push({ path: envPath, previous: p.envContent, next: p.env, createMode: '600' });
       await applyComposeChange({ conn, exec, readFile, writeFile }, {
-        dc, stackPath: stack.path, files, upArgs: shellQuote(name),
+        dc, stackPath: stack.path, project: composeProject(stack), files, upArgs: shellQuote(name),
       });
     });
     res.json(note ? { ok: true, note } : { ok: true });
