@@ -304,7 +304,7 @@ cat "/path/to/.env"          # read as for Update Env; a missing .env is created
 
 # 2. When a secret goes into an existing .env that group/other can read, make it private first
 #    (if stat or chmod fails, nothing is written and the action is refused)
-stat -c %a "/path/to/.env"                              # e.g. 644
+stat -L -c %a "/path/to/.env"                           # e.g. 644; -L: a symlink's target, which chmod changes
 chmod 600 "/path/to/.env"
 
 # 3. Write the compose file with the new service, then the .env with the new lines.
@@ -335,8 +335,11 @@ What goes where (`<SERVICE>` is the service name upper-cased, every character ot
 A row is **secret** by default when its key matches `PASS|SECRET|KEY|TOKEN|DSN` (case-insensitive); the user can flip it per row. Update Tag on the new service then takes the `.env` path (Case B), since the image ends with `:${TAG_<SERVICE>}`.
 
 **`.env` variables are only ever added**, never overwritten and never shared, so a new service cannot change what another service reads. Messages name the variable only, never a value.
-- A name whose `<SERVICE>` part equals another service's (`my-app`, `my_app`, `MY.APP`) is refused: "Service my_app would use the same .env variable names as service my-app (MY_APP_...); choose another name".
-- A variable that the compose file already reads anywhere (`${VAR}`, `${VAR:-x}`, `${VAR-x}`, `${VAR:?x}`, `$VAR`, or a bare `- VAR` / `VAR:` environment entry; `$$VAR` is a literal) is refused, whether `.env` sets it or not: "TAG_X is already used by service web in this stack; nothing was written. Choose another service name".
+
+The checks below cover every compose file that reads this `.env`: the stack's own and every other configured stack of the same server whose compose file is in the same directory. Those are read inside the stack lock (only when something goes into `.env`); one that cannot be read refuses the action ("Cannot read X, which shares this stack's .env, so nothing was written"). Compose files in that directory that are not configured in Dockyard are not seen.
+- Each service owns the names `TAG_<P>` and `<P>_<anything>`, where `<P>` is its `<SERVICE>` part. A new service whose names could overlap another service's is refused (only when it puts something in `.env`): the same prefix (`my-app`, `my_app`, `MY.APP`), one prefix followed by `_` starting the other (`my` + key `APP_PASSWORD` would be `MY_APP_PASSWORD`, which `my-app` + `PASSWORD` owns), or `TAG_<P>` falling under the other's prefix (a service named `tag`). "Service my could use the same .env variable names as service my-app (MY_... and MY_APP_...); choose another name".
+- A variable that a compose file already reads anywhere (`${VAR}`, `${VAR:-x}`, `${VAR-x}`, `${VAR:?x}`, `$VAR`, or a bare `- VAR` / `VAR:` entry under `environment` or `build.args`; `$$VAR` is a literal) is refused, whether `.env` sets it or not: "TAG_X is already used by service web in this stack; nothing was written. Choose another service name".
+- When any service loads the stack's `.env` whole through `env_file` (a string, a list, or the long form `{ path: ... }`; `.env`, `./.env` or the absolute path, resolved against the stack directory), that service would receive every new variable, secrets included, as container environment. So no new `.env` variable is written at all: "service legacy loads .env through env_file, so a new .env variable (TAG_NEW) would reach it too; nothing was written. Keep the values inline, or point that env_file at another file". This shows at Preview. Reusing a `TAG_` variable that is already there (below) is still allowed, since it adds nothing. An `env_file` naming any other file is not affected.
 - Not set in `.env` → appended.
 - An existing **secret** variable is always refused with the same message, whatever its value ("X is already set in .env; nothing was written. ..."), so a dry run cannot confirm a guessed value.
 - An existing `TAG_<SERVICE>` that nothing references is reused (left alone; the preview marks it "already set, reused") only when its raw text reads as the tag: exactly what would be written, or the tag in single quotes. Anything else (another value, double quotes, an unquoted `$`) is refused: "TAG_X is already set in .env to a different value; nothing was written. Rename the service or remove TAG_X from .env by hand".
