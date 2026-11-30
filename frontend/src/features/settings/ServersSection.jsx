@@ -37,7 +37,7 @@ export function serverToForm(s) {
     maintenance_flag_path: s.maintenance_flag_path || '',
     stacks: s.stacks?.length
       ? s.stacks.map((st) => ({
-          id: st.id, auto: !!st.auto, hidden: !!st.hidden,
+          id: st.id, auto: !!st.auto, hidden: !!st.hidden, lastError: st.last_error || '',
           name: st.name, path: st.path, versionInfo: versionInfoMapToRows(st.versionInfo),
         }))
       : [emptyStack()],
@@ -178,6 +178,9 @@ function ServerForm({ form, setForm, editing }) {
                 <Trash2 className="size-4" />
               </Button>
             </div>
+            {!st.auto && st.lastError && (
+              <p className="text-xs text-bad">Last poll error: {st.lastError}</p>
+            )}
             {st.auto && (
               <p className="text-xs text-muted-foreground">
                 <Tag>detected</Tag> found from the containers’ compose labels; the path can’t be changed. Hide it to keep it off the dashboard;

@@ -68,6 +68,15 @@ describe('Settings', () => {
     })));
   });
 
+  it('shows the last poll error of a manual stack', async () => {
+    api.fetchSettingsServers.mockResolvedValue([{ ...server, stacks: [{ ...server.stacks[0], hidden: 1, last_error: 'Command failed (exit 14): no such file' }] }]);
+    renderApp('/settings/servers');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Edit stage' }));
+    const sheet = await screen.findByRole('dialog', { name: 'Edit stage' });
+    expect(within(sheet).getByText('Last poll error: Command failed (exit 14): no such file')).toBeInTheDocument();
+  });
+
   it('sends a removed detected stack (hidden or not) in deletedIds', async () => {
     api.fetchSettingsServers.mockResolvedValue([{ ...server, stacks: [
       ...server.stacks,

@@ -54,10 +54,11 @@ describe('detected stacks', () => {
 
   it('shows a stack whose compose ps failed with its error', async () => {
     api.fetchContainers.mockResolvedValue({
-      stacks: [{ id: 1, index: 0, name: 'Main', path: '/m/dc.yml', auto: false, containers: [], error: 'Command failed (exit 1): no such file' }],
+      stacks: [{ id: 1, index: 0, name: 'Main', path: '/m/dc.yml', auto: false, containers: [], error: 'Command failed (exit 1): no such file'+'\n'+'more detail' }],
       standalone: [],
     });
     renderApp('/env/stage');
-    expect(await screen.findByText("Couldn't list this stack: Command failed (exit 1): no such file")).toBeInTheDocument();
+    const el = await screen.findByText("Couldn't list this stack: Command failed (exit 1): no such file");
+    expect(el).toHaveAttribute("title", "Command failed (exit 1): no such file\nmore detail");
   });
 });
