@@ -293,26 +293,70 @@ Each line is streamed to the browser in real time. Closing the panel closes the 
 
 ### Add Service  `+` in stack header
 
-Fill out the form (name, image, ports, env vars) → Add:
+Fill out the form (name, image repository, tag, restart, ports, environment rows, optional Traefik routing) → **Preview** → **Create service**.
+
+**Preview** sends the same request with `dryRun: true`: the backend reads the compose file (and the `.env` when something goes in it), plans the change exactly as it would write it, and returns the new service block and the `.env` lines. Secret values are masked (`********`) by the backend and again by the dialog. Nothing is written, no check or `up` runs, and the stack lock is not taken. Any edit to the form drops the preview, so **Create service** always sends what was last previewed. A refusal (duplicate name, `.env` collision, ...) already shows up at Preview.
 
 ```bash
-# 1. Read the existing compose file
+# 1. Read the compose file, and the .env next to it when the tag or a secret goes there
 cat "/path/to/docker-compose.yml"
+cat "/path/to/.env"          # read as for Update Env; a missing .env is created
 
-# 2. Backend appends the new service definition to the YAML
-#    New services get label: com.dockyard.managed=true
+# 2. Write the compose file with the new service, then the .env with the new lines.
+#    A .env that did not exist is created with mode 600 before anything is written into it.
 echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
+touch "/path/to/.env" && chmod 600 "/path/to/.env"     # only when the .env is new
+echo '<base64_encoded_content>' | base64 -d > "/path/to/.env"
 
-# 3. Check the whole file before starting anything
+# 3. Check the whole stack before starting anything
 docker compose -f "/path/to/docker-compose.yml" config -q
 
 # 4. Start the new service
 docker compose -f "/path/to/docker-compose.yml" up -d "new-service-name"
 ```
 
-If the check or `up` fails, the compose file gets its previous content back and the error is returned (see **Validate and roll back** under Update Environment Variable).
+If the check or `up` fails, **both** files get their previous content back (a `.env` this action created is removed) and the error is returned (see **Validate and roll back** under Update Environment Variable). The whole action holds the stack lock.
 
-A name that already exists in the stack is refused ("Service X already exists in this stack") instead of replacing that service. Environment values are literal (`$` is written as `$$`); the image and ports are written as typed, so `${REGISTRY}/app:${TAG}` stays a variable reference.
+What goes where (`<SERVICE>` is the service name upper-cased, every character other than `A-Z0-9` turned into `_`; `beta-backend` → `BETA_BACKEND`):
+
+| Input | docker-compose.yml | .env |
+|---|---|---|
+| Image repository + tag | `image: <repo>:${TAG_<SERVICE>}` (the repository is written as typed, so `${IMAGE_HOST}/app` stays a variable reference) | `TAG_<SERVICE>=<tag>` |
+| Env row, **secret** on | `KEY=${<SERVICE>_<KEY>}` (`<KEY>` upper-cased the same way) | `<SERVICE>_<KEY>=<value>`, quoted like Update Env (plain values as is, others single-quoted) |
+| Env row, secret off | `KEY=value`, literal: `$` is written as `$$` | — |
+| Traefik section on | `traefik.*` labels (below) | — |
+| always | `container_name: <name>`, `restart`, label `com.dockyard.managed=true` | — |
+
+A row is **secret** by default when its key matches `PASS|SECRET|KEY|TOKEN|DSN` (case-insensitive); the user can flip it per row. Update Tag on the new service then takes the `.env` path (Case B), since the image ends with `:${TAG_<SERVICE>}`.
+
+**`.env` variables are only ever added**, never overwritten, so a new service cannot change what another service reads:
+- not set yet → appended;
+- already set to the **same** value → reused, the line is left alone (the preview marks it "already set, reused"). A reused `TAG_<SERVICE>` is then shared: Update Tag on either service changes both;
+- set to a **different** value → refused: "TAG_X is already set in .env to a different value; nothing was written. Rename the service or remove TAG_X from .env by hand". The message names the variable only, never a value.
+
+**Traefik section** (off by default; off = internal service, no Traefik labels): hosts (comma list), optional path prefix, container port, middlewares (`cors-open@file`, `gzip@file`, `body-limit@file`, `strip-api@file`; `body-limit` is on by default, `strip-api` can only be picked with a path prefix). The router and the Traefik service are named after the compose service. Labels, in this order:
+
+```yaml
+    labels:
+      - com.dockyard.managed=true
+      - traefik.enable=true
+      - traefik.http.routers.beta-backend.rule=(Host(`beta.stage.namaa.io`) || Host(`origin.beta.stage.namaa.io`)) && PathPrefix(`/api/`)
+      - traefik.http.routers.beta-backend.entrypoints=websecure
+      - traefik.http.routers.beta-backend.tls=true
+      - traefik.http.routers.beta-backend.middlewares=cors-open@file,body-limit@file,strip-api@file
+      - traefik.http.services.beta-backend.loadbalancer.server.port=9901
+```
+
+One host gives ``Host(`a`)``; several are joined with `||` (in parentheses when a path prefix follows). Without a path prefix there is no `PathPrefix`; with no middleware picked there is no `middlewares` label. Middlewares are always chained in the order cors-open, gzip, body-limit, strip-api, whatever order they were ticked in. The service joins the stack's default network only (on stage: the shared external network).
+
+**Refused (400 before anything is read, or an error before anything is written):**
+- A name that already exists in the stack, also one the `services` map gets through `<<` ("Service X already exists in this stack").
+- A Traefik router or service name that another service of this stack already declares in its labels ("Traefik router X is already used by service Y in this stack"). Routers in other stacks are not checked.
+- A repository that already carries a tag or digest (`:` or `@` in its last path segment, outside `${...}`); a tag outside Docker's `[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}`.
+- Env keys outside `[A-Za-z_][A-Za-z0-9_.-]*`, a key given twice, two secret keys that map to the same variable (`db.pass` and `DB_PASS`), a secret value with a newline, a single quote or a backslash (the last two as for Update Env), and secret rows for a service name starting with a digit (it would make an invalid variable name).
+- Traefik: no host, a host that is not a hostname (letters, digits and `-` in each dot-separated label), a path prefix not matching `/[A-Za-z0-9._~/-]*`, a port outside 1–65535, an unknown middleware, `strip-api@file` without a path prefix, and a service name with a dot (it would split the label key).
+
+The older request shape (`image` with its tag, `environment` as `{ KEY: value }`) is still accepted and writes everything inline, as before.
 
 ---
 
@@ -473,14 +517,21 @@ A name that already exists is refused. Otherwise a new key is added under `servi
 services:
   new-service:
     container_name: new-service
-    image: myrepo/new-service:latest
+    image: ${IMAGE_HOST}/new-service:${TAG_NEW_SERVICE}
     restart: always
     labels:
-      com.dockyard.managed: "true"
+      - com.dockyard.managed=true
+      # plus the traefik.* labels when the Traefik section is on (see Add Service)
     ports:
       - 8080:8080
     environment:
-      - KEY=VALUE        # a `$` in VALUE is written as `$$`
+      - TZ=UTC                                  # inline: a `$` in the value is written as `$$`
+      - DB_PASSWORD=${NEW_SERVICE_DB_PASSWORD}  # secret: the value is in .env
+```
+and in the `.env` next to it (only the lines that are not there yet):
+```
+TAG_NEW_SERVICE=stage-12
+NEW_SERVICE_DB_PASSWORD='p$ss #1'
 ```
 Then `config -q` and `docker compose up -d "new-service"` (see **Validate and roll back**).
 
@@ -494,7 +545,7 @@ Then `config -q` and `docker compose up -d "new-service"` (see **Validate and ro
 | Update tag (env var) | `.env` | last `VAR=` line rewritten (or appended) | `echo base64 \| base64 -d >` |
 | Update env var (inline) | `docker-compose.yml` | entry replaced in place, or added (`$` → `$$`) | `echo base64 \| base64 -d >` |
 | Update env var (env-file) | `.env` | last `VAR=` line rewritten (or appended), quoted when needed | `echo base64 \| base64 -d >` |
-| Add new service | `docker-compose.yml` | service added under `services` | `echo base64 \| base64 -d >` |
+| Add new service | `docker-compose.yml` (+ `.env`) | service added under `services`; tag and secret values appended to `.env` (never overwritten) | `echo base64 \| base64 -d >` |
 
 **Nothing uses `sed`, `awk`, `grep -i`, or in-place regex on the YAML.** `.env` lines are matched by variable name only.
 
@@ -512,7 +563,7 @@ dockyard/
 │   │   ├── servers.js          # GET /:env/containers (list + inspect)
 │   │   ├── containers.js       # POST actions: restart/up/stop/update-tag/update-env/pull-recreate
 │   │   ├── builds.js           # GET branches, POST clone, POST build (streamed)
-│   │   ├── services.js         # POST add service to compose stack
+│   │   ├── services.js         # POST add service to compose stack (dryRun = preview)
 │   │   ├── logs.js             # WebSocket log streaming
 │   │   ├── history.js          # GET deploy history
 │   │   ├── settings.js         # CRUD for servers, stacks, notifications, config
@@ -522,6 +573,7 @@ dockyard/
 │       ├── git.js              # Git clone / fetch / checkout / spawn build
 │       ├── docker.js           # Parse docker compose ps + docker inspect output
 │       ├── compose.js          # Read & rewrite docker-compose.yml / .env files
+│       ├── add-service.js      # Plan Add Service: service block, .env lines, Traefik labels
 │       ├── stack-lock.js       # One compose/.env edit per stack directory at a time
 │       ├── history.js          # Write deploy history rows to SQLite
 │       └── notify.js           # Send webhook / email notifications
