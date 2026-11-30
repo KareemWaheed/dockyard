@@ -337,6 +337,6 @@ function needsEnvFile(def) {
 }
 
 module.exports = {
-  MASK, MIDDLEWARES, tagVarName, secretVarName, validateAddService, traefikLabels, planAddService, needsEnvFile,
+  MASK, MIDDLEWARES, tagVarName, secretVarName, validateAddService, traefikLabels, planAddService, needsEnvFile, envRows,
   referencedVars, rawEnvValue, sameEnvText,
 };

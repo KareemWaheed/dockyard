@@ -351,7 +351,7 @@ server.listen(0, async () => {
     const snapSvc = { name: 'snap', image: 'reg/s', tag: '1' };
     res = await post(port, { ...snapSvc, dryRun: true });
     const { snapshot } = (await res.json()).preview;
-    assert.match(snapshot, /^[0-9a-f]{64}$/);
+    assert.match(snapshot, /^[0-9a-f]{64}\.[0-9a-f]{64}$/, 'files hash . request digest');
     const envBeforeSnap = files[ENV];
     files[ENV] += 'OTHER=1\n'; // edited by hand on the server after the preview
     calls.ops.length = 0;
@@ -379,6 +379,40 @@ server.listen(0, async () => {
     const fresh = (await res.json()).preview.snapshot;
     res = await post(port, { ...snapSvc, snapshot: fresh });
     assert.strictEqual(res.status, 200, await res.text());
+
+    // the snapshot is bound to the previewed body and stack: any difference is refused before
+    // anything is read or written; the very same body is created
+    const boundSvc = {
+      name: 'bound', image: 'reg/b', tag: '1',
+      environment: [{ key: 'TZ', value: 'UTC', secret: false }, { key: 'API_KEY', value: 'k1', secret: true }],
+      traefik: { hosts: 'b.example.com', port: 8080, middlewares: [] },
+    };
+    res = await post(port, { ...boundSvc, dryRun: true });
+    text = await res.text();
+    assert.strictEqual(res.status, 200, text);
+    const bound = JSON.parse(text).preview.snapshot;
+    assert.ok(!bound.includes('k1'), 'the snapshot never carries a secret value');
+    const withRow = (i, change) => boundSvc.environment.map((r, j) => (j === i ? { ...r, ...change } : r));
+    for (const [why, ref, body] of [
+      ['a changed secret value', '0', { ...boundSvc, environment: withRow(1, { value: 'k2' }) }],
+      ['a changed secret flag', '0', { ...boundSvc, environment: withRow(1, { secret: false }) }],
+      ['a changed Traefik port', '0', { ...boundSvc, traefik: { ...boundSvc.traefik, port: 8081 } }],
+      ['Traefik dropped', '0', { ...boundSvc, traefik: undefined }],
+      ['another stack row (same compose file)', `id:${autoId}`, boundSvc],
+    ]) {
+      calls.exec.length = 0;
+      calls.ops.length = 0;
+      res = await postTo(port, ref, { ...body, snapshot: bound });
+      assert.strictEqual(res.status, 409, why);
+      assert.strictEqual((await res.json()).error, 'This request differs from the preview; nothing was written. Preview again', why);
+      assert.strictEqual(calls.ops.length, 0, `${why}: nothing read or written`);
+    }
+    assert.ok(!yaml.load(files[STACK]).services.bound, 'not created by a refused request');
+    res = await post(port, { ...boundSvc, snapshot: 42 });
+    assert.strictEqual(res.status, 400, 'a non-string snapshot');
+    res = await post(port, { ...boundSvc, snapshot: bound });
+    assert.strictEqual(res.status, 200, await res.text());
+    assert.ok(yaml.load(files[STACK]).services.bound, 'the previewed body is created');
 
     // dryRun must be a boolean: the string "false" is refused, nothing runs or is written
     calls.exec.length = 0;

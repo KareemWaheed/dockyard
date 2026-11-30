@@ -3,7 +3,7 @@ const db = require('../db');
 const path = require('path').posix;
 const crypto = require('crypto');
 const { connect, exec, readFile, writeFile } = require('../services/ssh');
-const { validateAddService, planAddService, needsEnvFile } = require('../services/add-service');
+const { validateAddService, planAddService, needsEnvFile, envRows } = require('../services/add-service');
 const { decryptField } = require('../encryption');
 const { shellQuote } = require('../services/shell');
 const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
@@ -91,6 +91,25 @@ function snapshotOf(composeContent, envContent, siblings, envBlocked = null) {
   return h.digest('hex');
 }
 
+// Keyed per process: the request digest covers secret values, and a plain hash of a short secret
+// could be guessed offline from the preview response. A restart only means "Preview again".
+const REQUEST_KEY = crypto.randomBytes(32);
+
+// What a plan was computed for: the stack (server, row, compose file) and the request's service
+// definition, field by field in a fixed order (environment as rows, secret as a boolean). The
+// preview's snapshot carries it next to the files' hash, so a Create whose body differs from the
+// previewed one (another value, secret flag, Traefik setting or stack) is refused.
+function requestDigest(server, stack, def) {
+  const t = def.traefik;
+  const canonical = JSON.stringify([
+    server.id, stack.id, path.normalize(stack.path),
+    def.name, def.image, def.tag ?? null, def.ports ?? null, def.restart ?? null,
+    envRows(def.environment).map((r) => [r.key, r.value, !!r.secret]),
+    t ? [t.hosts ?? null, t.pathPrefix ?? null, t.port ?? null, t.middlewares ?? null] : null,
+  ]);
+  return crypto.createHmac('sha256', REQUEST_KEY).update(canonical).digest('hex');
+}
+
 // Secrets must not land in a .env other users can read. Returns null when the existing .env
 // is already private (no group/other bits), else its current mode (e.g. '644'); with
 // `fix`, also runs chmod 600 and throws if that fails (nothing has been written yet). The
@@ -120,8 +139,9 @@ async function privateEnvMode(conn, envPath, fix) {
 // body: { name, image, tag?, ports, restart, environment, traefik?, dryRun? }
 //   environment: [{ key, value, secret }] (secret rows go to .env) or the old { KEY: value } form (all inline)
 //   traefik: { hosts, pathPrefix?, port, middlewares[] } or absent for an internal service
-//   dryRun: plan only and return { preview: { yaml, env, note, snapshot } } (secret values masked); nothing is written
-//   snapshot: the preview's snapshot; when given, Create is refused if the files changed since
+//   dryRun: true plans only and returns { preview: { yaml, env, note, snapshot } } (secret values masked); nothing is written
+//   snapshot: the preview's snapshot (`<files hash>.<request digest>`); when given, Create is refused
+//     if its body or stack differs from the previewed one, or if the files changed since
 router.post('/:env/:stackIdx', async (req, res) => {
   const { env, stackIdx } = req.params;
   const server = db.prepare('SELECT * FROM servers WHERE env_key = ?').get(env);
@@ -148,6 +168,13 @@ router.post('/:env/:stackIdx', async (req, res) => {
   const def = { name, image, tag, ports, environment, restart, traefik: traefik || undefined };
   const invalid = validateAddService(def);
   if (invalid) return res.status(400).json({ error: invalid });
+
+  if (snapshot !== undefined && typeof snapshot !== 'string') return res.status(400).json({ error: 'snapshot must be a string' });
+  const request = requestDigest(server, stack, def);
+  // The body must be the one that was previewed: checked first, nothing is read for it.
+  if (snapshot !== undefined && snapshot.split('.')[1] !== request) {
+    return res.status(409).json({ error: 'This request differs from the preview; nothing was written. Preview again' });
+  }
 
   const dc = composeCmd(server);
   if (!dc) return res.status(400).json({ error: INVALID_COMPOSE_CMD });
@@ -186,12 +213,12 @@ router.post('/:env/:stackIdx', async (req, res) => {
     if (dryRun === true) {
       const p = await plan();
       const mode = tightens(p) ? await privateEnvMode(conn, envPath, false) : null;
-      return res.json({ ok: true, preview: { yaml: p.block, env: p.envLines, note: joinNotes(p.note, modeNote(mode, false)), snapshot: p.snapshot } });
+      return res.json({ ok: true, preview: { yaml: p.block, env: p.envLines, note: joinNotes(p.note, modeNote(mode, false)), snapshot: `${p.snapshot}.${request}` } });
     }
     let note = null;
     await withStackLock(stackLockKey(env, stack.path), async () => {
       const p = await plan();
-      if (snapshot !== undefined && snapshot !== p.snapshot) {
+      if (snapshot !== undefined && snapshot.split('.')[0] !== p.snapshot) {
         throw new Error("The stack's files changed since the preview; nothing was written. Preview again");
       }
       // Last look right before writing: the lock only keeps out this process, not edits on the server.
