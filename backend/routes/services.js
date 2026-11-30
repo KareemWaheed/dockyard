@@ -14,9 +14,16 @@ const { resolveStackRef, isMultiFile, rowFiles, composeProject } = require('../s
 
 router.param('env', rejectDisabledEnv);
 
-// Reading the files of the directory and of other stacks while the locks are held: short, so a hung
-// mount cannot hold the host's router lock for long (the stack's own files use the default).
+// Reading the files of the directory and of other stacks, and docker ps, while the locks are held:
+// short, so a hung mount or dockerd cannot hold the host's router lock for long (the stack's own
+// files use the default).
 const READ_UNDER_LOCK_MS = 30 * 1000;
+
+// Why a remote read failed, for a note or an error: never the command's stdout, which is the
+// file's content when stderr is empty. readOptionalFile's own errors (exit 4, 5) carry no output.
+function readFailure(err) {
+  return err.stdout === undefined ? err.message : `exit ${err.exitCode}${err.stderr ? `: ${err.stderr.trim()}` : ''}`;
+}
 
 // The one place a stack is looked up from the URL: `id:<n>`, an absolute path, or an index.
 function findStack(server, stackRef) {
@@ -71,7 +78,7 @@ async function detectedEnvProblem(conn, stack, composeDir) {
   const label = 'com.docker.compose.project.working_dir';
   // In `docker ps --format`, .Labels is one comma-joined string: `index .Labels` fails there
   // ("cannot index slice/array with type string"); `.Label "<key>"` reads one label.
-  const out = await exec(conn, `docker ps -a --filter ${shellQuote(`label=com.docker.compose.project=${stack.project}`)} --format ${shellQuote(`{{.Label "${label}"}}`)}`);
+  const out = await exec(conn, `docker ps -a --filter ${shellQuote(`label=com.docker.compose.project=${stack.project}`)} --format ${shellQuote(`{{.Label "${label}"}}`)}`, { timeoutMs: READ_UNDER_LOCK_MS });
   const lines = out.split('\n').map((s) => s.trim()).filter(Boolean);
   // Anything that is not an absolute path (e.g. a template error printed with exit 0) is not a directory.
   if (lines.some((l) => !l.startsWith('/'))) return unconfirmed(`docker did not report the working directory of project ${stack.project} (${lines.find((l) => !l.startsWith('/')).slice(0, 120)})`);
@@ -85,7 +92,7 @@ async function detectedEnvProblem(conn, stack, composeDir) {
 // Traefik router and service names are global across every container on the host (any stack,
 // Dockyard-managed or not). Refuse a name some container's labels already use.
 async function refuseRouterOnHost(conn, router) {
-  const out = await exec(conn, `docker ps -a --format ${shellQuote('{{.Names}}\t{{.Labels}}')}`);
+  const out = await exec(conn, `docker ps -a --format ${shellQuote('{{.Names}}\t{{.Labels}}')}`, { timeoutMs: READ_UNDER_LOCK_MS });
   const prefixes = [`traefik.http.routers.${router}.`, `traefik.http.services.${router}.`];
   for (const line of out.split('\n')) {
     const [container, labels = ''] = line.split('\t');
@@ -228,8 +235,6 @@ router.post('/:env/:stackIdx', async (req, res) => {
       // A file the server refused to read (exit code: missing or inaccessible directory, permission
       // denied) is a fact about that file; a timeout or a broken channel is not, and fails the action.
       const refused = (err) => typeof err.exitCode === 'number' && !err.timedOut;
-      // The reason shown in a note: never the command's stdout (that would be file content).
-      const reasonOf = (err) => (err.exitCode === 4 || err.exitCode === 5 ? err.message : `exit ${err.exitCode}${err.stderr ? `: ${err.stderr}` : ''}`);
       const unreadable = []; // { path, reason } skipped for the router check only
       const siblings = [];
       for (const file of sameDirFiles(server, stack)) {
@@ -238,8 +243,8 @@ router.post('/:env/:stackIdx', async (req, res) => {
           content = await readOptionalFile({ exec, readFile }, conn, file, { timeoutMs: READ_UNDER_LOCK_MS });
         } catch (err) {
           // Only the router check needs it when nothing goes in .env: skipped like other stacks' files.
-          if (!usesEnv && refused(err)) { unreadable.push({ path: file, reason: reasonOf(err) }); continue; }
-          throw new Error(`Cannot read ${file}, which shares this stack's .env, so nothing was written: ${err.message}`);
+          if (!usesEnv && refused(err)) { unreadable.push({ path: file, reason: readFailure(err) }); continue; }
+          throw new Error(`Cannot read ${file}, which shares this stack's .env, so nothing was written: ${readFailure(err)}`);
         }
         if (content !== null) siblings.push({ path: file, content });
       }
@@ -253,8 +258,8 @@ router.post('/:env/:stackIdx', async (req, res) => {
         const files = otherStackFiles(server, stack, siblings.map((s) => s.path).concat(unreadable.map((u) => u.path)));
         const read = await Promise.all(files.map((file) => readOptionalFile({ exec, readFile }, conn, file, { timeoutMs: READ_UNDER_LOCK_MS })
           .then((content) => ({ path: file, content }), (err) => {
-            if (!refused(err)) throw new Error(`Cannot read ${file} to check Traefik router ${def.name}, so nothing was written: ${err.message}`);
-            unreadable.push({ path: file, reason: reasonOf(err) });
+            if (!refused(err)) throw new Error(`Cannot read ${file} to check Traefik router ${def.name}, so nothing was written: ${readFailure(err)}`);
+            unreadable.push({ path: file, reason: readFailure(err) });
             return null;
           })));
         const { skipped } = refuseRouterInOtherStacks(read.filter((f) => f && f.content !== null), def.name);
@@ -291,7 +296,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
       // The compose files sharing the .env fed the variable and router checks: they must not have
       // changed either (one edited meanwhile could start using a name this request writes).
       for (const s of p.siblings || []) {
-        const now = await readOptionalFile({ exec, readFile }, conn, s.path);
+        const now = await readOptionalFile({ exec, readFile }, conn, s.path, { timeoutMs: READ_UNDER_LOCK_MS });
         if (now !== s.content) {
           throw Object.assign(new Error(`${s.path}, which shares this stack's .env, changed while Add Service was running; nothing was written. Try again`), { status: 409 });
         }

@@ -193,6 +193,7 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
         out = run(`${dir}/new.env`, 'NEWER=1\n', undefined, failingCopy);
         assert.notStrictEqual(out.status, 0);
         assert.ok(!fs.existsSync(`${dir}/new.env`), 'no half-written new file');
+        assert.match(out.stderr, /writing failed part-way; the half-written new file was removed/, 'no "previous content" claimed for a new file');
         assert.deepStrictEqual(tmpLeft(), [], 'no temp file left');
         // the shell is killed (dropped connection: SIGHUP/TERM) in the middle of the in-place copy:
         // the trap puts the saved content back before deleting the backup
@@ -242,6 +243,12 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
         assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n", 'restored');
         assert.deepStrictEqual(tmpLeft(), []);
         // a closed stderr (SIGPIPE) cannot stop the restore: it runs before the message, and PIPE is trapped
+        // INTERNALS.md shows the command one step per line: it must be exactly what is sent
+        const docText = fs.readFileSync(pathMod.join(__dirname, '..', '..', 'INTERNALS.md'), 'utf8').replace(/\r\n/g, '\n');
+        const docStart = docText.indexOf('cleanup() { if [ -n');
+        const docBlock = docText.slice(docStart, docText.indexOf('cleanup; exit 0', docStart) + 'cleanup; exit 0'.length);
+        const generated = writeFileCommand('/path/to/file', 0).replace(/'0'/g, "'N'").replace(/ 0 bytes/g, ' N bytes');
+        assert.strictEqual(docBlock.split('\n').join('; '), generated, 'INTERNALS.md "Writing a file" matches writeFileCommand');
         const cmd = writeFileCommand('/t', 1);
         assert.ok(/trap onsignal HUP INT TERM PIPE;/.test(cmd), 'PIPE trapped');
         assert.ok(cmd.indexOf('if restore; then') < cmd.indexOf('writing failed part-way'), 'restore before the message');

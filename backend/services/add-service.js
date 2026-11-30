@@ -150,7 +150,7 @@ function refuseRouterInOtherStacks(files, router) {
       // Any file on the host lands here: aliases are bounded (MAX_ALIASES).
       parsed = { ...f, doc: parseComposeDoc(f.content).toJS({ maxAliasCount: MAX_ALIASES }) || {} };
     } catch (err) {
-      skipped.push({ path: f.path, reason: /alias/i.test(err.message) ? 'too many YAML aliases' : 'invalid YAML' });
+      skipped.push({ path: f.path, reason: /Excessive alias count/i.test(err.message) ? 'too many YAML aliases' : 'invalid YAML' });
       continue;
     }
     for (const [svcName, svc] of servicesOf(parsed)) {
@@ -186,7 +186,15 @@ const MAX_ALIASES = 10000;
 // The compose files that share the stack's .env: the stack's own (first) and every other one
 // in the same directory, as { path, content }, parsed once.
 function parseFiles(files) {
-  return files.map((f, i) => ({ ...f, doc: (i === 0 ? composeToJS(parseComposeDoc(f.content)) : parseComposeDoc(f.content).toJS({ maxAliasCount: MAX_ALIASES })) || {} }));
+  return files.map((f, i) => {
+    if (i === 0) return { ...f, doc: composeToJS(parseComposeDoc(f.content)) || {} };
+    try {
+      return { ...f, doc: parseComposeDoc(f.content).toJS({ maxAliasCount: MAX_ALIASES }) || {} };
+    } catch (err) {
+      const why = /Excessive alias count/i.test(err.message) ? 'it has too many YAML aliases' : err.message;
+      throw new Error(`Cannot parse ${f.path}, which shares this stack's .env, so nothing was written: ${why}`);
+    }
+  });
 }
 function servicesOf(file) {
   const services = file.doc.services;

@@ -97,13 +97,13 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
     }
   } catch (err) {
     const last = written[written.length - 1];
-    // A content write that did not answer may still be running on the server (sshd does not stop
-    // it when the channel closes) and could land after a restore: that one file is left for a
-    // check by hand; the files written before it are restored as usual.
-    if (err.timedOut && last.contentAttempted) {
-      written.pop();
-      const restored = written.length ? ` ${await restore()}` : '';
-      throw new Error(`Write outcome unknown: writing ${last.file.path} did not answer in time; it was left as it is, check it by hand (the write may still land).${restored} ${err.message}`);
+    // A step that did not answer (the write, or the touch/chmod before it) may still be running on
+    // the server (sshd does not stop it when the channel closes) and could land after a restore,
+    // leaving the stack half-changed; the connection may be dead too. Nothing is restored: the
+    // error says what is known about each file, for a check by hand.
+    if (err.timedOut) {
+      const before = written.slice(0, -1).map((w) => w.file.path);
+      throw new Error(`Write outcome unknown: ${last.contentAttempted ? 'writing' : 'preparing'} ${last.file.path} did not answer in time and may still complete, so nothing was restored.${before.length ? ` ${before.join(' and ')} ${before.length > 1 ? 'were' : 'was'} fully written.` : ''} Check ${written.map((w) => w.file.path).join(' and ')} by hand. ${err.message}`);
     }
     throw new Error(`Writing ${last.file.path} failed: ${err.message} ${await restore()}`);
   }

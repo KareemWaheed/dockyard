@@ -155,15 +155,13 @@ function writeFileCommand(remotePath, byteLength) {
   const n = Number(byteLength);
   if (!Number.isInteger(n) || n < 0) throw new Error('writeFileCommand needs the content byte length');
   return [
-    'tmp=$(mktemp) || exit 1',
-    'bak=$(mktemp) || { rm -f -- "$tmp"; exit 1; }',
     // keep=1: the restore failed, so the backup (the only copy of the previous content) stays.
-    'cleanup() { rm -f -- "$tmp"; if [ "$keep" != 1 ]; then rm -f -- "$bak"; fi; }',
-    'had=0; copying=0; keep=0',
+    'cleanup() { if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi; if [ "$keep" != 1 ] && [ -n "$bak" ]; then rm -f -- "$bak"; fi; }',
+    'tmp=; bak=; had=0; copying=0; keep=0',
     // Puts the saved content back (or removes a file that did not exist before).
     `restore() { if [ "$had" = 1 ]; then cat "$bak" > ${p}; else rm -f -- ${p}; fi; }`,
     // After a failed restore: keep the backup when there is previous content, and say where it is.
-    `unrestored() { if [ "$had" = 1 ]; then keep=1; printf '%s and restoring the previous content failed too; it is kept in %s\n' "$1" "$bak" >&2; else printf '%s and the half-written new file %s could not be removed\n' "$1" ${p} >&2; fi; }`,
+    `unrestored() { if [ "$had" = 1 ]; then keep=1; printf '%s and restoring the previous content failed too; it is kept in %s\\n' "$1" "$bak" >&2; else printf '%s and the half-written new file %s could not be removed\\n' "$1" ${p} >&2; fi; }`,
     // Run by the trap: further signals are ignored so the restore and cleanup are not cut short.
     "onsignal() { trap '' HUP INT TERM PIPE; if [ \"$copying\" = 1 ]; then restore || unrestored 'interrupted while writing'; fi; cleanup; exit 1; }",
     // A shell killed by a signal (HUP/INT/TERM, or PIPE when writing to a channel that is gone) must
@@ -172,11 +170,14 @@ function writeFileCommand(remotePath, byteLength) {
     // not signal an exec without a pty when the channel closes (e.g. Dockyard's timeout): the shell
     // then just finishes. SIGKILL cannot be trapped.
     // If the restore itself fails, the backup is kept (private, in $TMPDIR) and its path printed.
+    // Set before the temp files exist, so a signal between the two mktemp calls leaves none behind.
     "trap onsignal HUP INT TERM PIPE",
+    'tmp=$(mktemp) || exit 1',
+    'bak=$(mktemp) || { cleanup; exit 1; }',
     `if ! cat > "$tmp"; then cleanup; exit 1; fi`,
     `if [ "$(wc -c < "$tmp" | tr -d ' ')" != '${n}' ]; then echo "short write: received a different size than the ${n} bytes sent; the file was not changed" >&2; cleanup; exit 1; fi`,
     `if [ -e ${p} ]; then cat ${p} > "$bak" || { echo "could not save the current file before writing; it was not changed" >&2; cleanup; exit 1; }; had=1; fi`,
-    `copying=1; if ! cat "$tmp" > ${p}; then if restore; then copying=0; echo "writing failed part-way; the previous content was restored" >&2; else keep=$had; copying=0; unrestored "writing failed part-way"; fi; cleanup; exit 1; fi; copying=0`,
+    `copying=1; if ! cat "$tmp" > ${p}; then if restore; then copying=0; if [ "$had" = 1 ]; then echo "writing failed part-way; the previous content was restored" >&2; else echo "writing failed part-way; the half-written new file was removed" >&2; fi; else keep=$had; copying=0; unrestored "writing failed part-way"; fi; cleanup; exit 1; fi; copying=0`,
     'cleanup; exit 0',
   ].join('; ');
 }

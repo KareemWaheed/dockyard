@@ -22,6 +22,7 @@ require.cache[require.resolve('../services/ssh')] = {
     exec: async (_c, cmd, opts) => {
       calls.exec.push(cmd);
       calls.ops.push(`exec ${cmd}`);
+      if (calls.onExecOpts) calls.onExecOpts(cmd, opts);
       if (calls.onExec) await calls.onExec(cmd);
       // working_dir of a detected project's containers
       const wd = /^docker ps -a --filter 'label=com\.docker\.compose\.project=(.+?)' --format /.exec(cmd);
@@ -544,7 +545,19 @@ server.listen(0, async () => {
     files[THIRD] = `${big.join('\n')}\n`;
     res = await post(port, { ...routed, name: 'bigrt', dryRun: true });
     assert.match((await res.json()).error, /Traefik router bigrt is already used by service bigrt of \/srv\/third\/docker-compose\.yml/);
+    // an alias to an anchor that does not exist is invalid YAML, not "too many aliases"
+    files[THIRD] = 'services:\n  t:\n    image: t:1\n    logging: *nolog\n';
+    res = await post(port, { ...routed, name: 'fresh6', dryRun: true });
+    assert.match((await res.json()).preview.note, /could not parse \/srv\/third\/docker-compose\.yml \(invalid YAML\)/);
     files[THIRD] = 'services:\n  t:\n    image: t:1\n';
+    // a file sharing the .env over the alias bound refuses the action and names the file
+    const SIBL = '/srv/app/lol.yml';
+    const siblRow = db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Lol', ?)").run(sid, SIBL).lastInsertRowid;
+    files[SIBL] = `${lol.join('\n')}\nservices:\n  l:\n    image: l:1\n`;
+    res = await post(port, { name: 'lolsib', image: 'reg/l', tag: '1', dryRun: true });
+    assert.match((await res.json()).error, /Cannot parse \/srv\/app\/lol\.yml, which shares this stack's \.env, so nothing was written: it has too many YAML aliases/);
+    db.prepare('DELETE FROM compose_stacks WHERE id = ?').run(siblRow);
+    delete files[SIBL];
     // a same-directory file that cannot be read does not block a routed create that writes nothing
     // to .env (it is only needed for the router check): skipped and noted
     const SIBX = '/srv/app/unreadable.yml';
@@ -555,7 +568,16 @@ server.listen(0, async () => {
     assert.match((await res.json()).preview.note, /Could not read \/srv\/app\/unreadable\.yml \(exit 1: cat: Permission denied\)/);
     // ... but blocks one that writes to .env (its variables matter)
     res = await post(port, { name: 'withenv', image: 'n', tag: '1', traefik: { hosts: 'n.example.com', port: 80 }, dryRun: true });
-    assert.match((await res.json()).error, /Cannot read \/srv\/app\/unreadable\.yml, which shares this stack's \.env/);
+    const sibErr = (await res.json()).error;
+    assert.match(sibErr, /Cannot read \/srv\/app\/unreadable\.yml, which shares this stack's \.env, so nothing was written: exit 1: cat: Permission denied$/);
+    assert.ok(!/SECRET=leak/.test(sibErr), 'the error never shows command stdout (file content)');
+    // docker ps under the locks gets the short limit too
+    let psTimeout;
+    calls.onExecOpts = (cmd, o) => { if (cmd.startsWith("docker ps -a --format '{{.Names}}")) psTimeout = o && o.timeoutMs; };
+    calls.unreadable = [];
+    res = await post(port, { name: 'pst', image: 'n:1', traefik: { hosts: 'n.example.com', port: 80 }, dryRun: true });
+    calls.onExecOpts = undefined;
+    assert.strictEqual(psTimeout, 30000);
     calls.unreadable = [];
     db.prepare('DELETE FROM compose_stacks WHERE id = ?').run(sibxRow);
     // this stack's own file registered under another env row is not "another stack"
