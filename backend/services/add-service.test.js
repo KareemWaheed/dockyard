@@ -111,11 +111,11 @@ assert.strictEqual(plan(stack, 'TAG_BETA_BACKEND: stage-12\n', { ...stage, envir
 
 // --- A variable the stack already reads is never reused or added, whatever .env holds.
 const usesMyApp = 'services:\n  my-app:\n    image: reg/app:${TAG_MY_APP}\n';
-assert.throws(() => plan(usesMyApp, 'TAG_MY_APP=1\n', { name: 'my_app', image: 'reg/app', tag: '1' }), /same \.env variable names as service my-app/);
+assert.throws(() => plan(usesMyApp, 'TAG_MY_APP=1\n', { name: 'my_app', image: 'reg/app', tag: '1' }), /TAG_MY_APP could also be a variable of service my-app \(it owns TAG_MY_APP and MY_APP_\.\.\.\)/);
 const otherUser = 'services:\n  api:\n    image: reg/api:${TAG_MY_APP}\n';
 assert.throws(() => plan(otherUser, 'TAG_MY_APP=1\n', { name: 'my_app', image: 'reg/app', tag: '1' }), /TAG_MY_APP is already used by service api in this stack/);
 const webDefault = 'services:\n  web:\n    image: reg/web:${TAG_WEB:-latest}\n';
-assert.throws(() => plan(webDefault, null, { name: 'WEB', image: 'reg/web', tag: '2' }), /Service WEB could use the same \.env variable names as service web \(WEB_\.\.\. and WEB_\.\.\.\); choose another name/);
+assert.throws(() => plan(webDefault, null, { name: 'WEB', image: 'reg/web', tag: '2' }), /TAG_WEB could also be a variable of service web \(it owns TAG_WEB and WEB_\.\.\.\)/);
 assert.throws(() => plan('services:\n  old:\n    image: reg/web:${TAG_WEB:-latest}\n', null, { name: 'WEB', image: 'reg/web', tag: '2' }), /TAG_WEB is already used by service old in this stack/, '${VAR:-default} with no .env line');
 for (const ref of ['$TAG_NEW', '${TAG_NEW-x}', '${TAG_NEW:?missing}']) {
   assert.throws(() => plan(`services:\n  a:\n    image: reg/a:1\n    command: echo ${ref}\n`, null, { name: 'new', image: 'reg/n', tag: '1' }), /TAG_NEW is already used by service a/, ref);
@@ -123,17 +123,24 @@ for (const ref of ['$TAG_NEW', '${TAG_NEW-x}', '${TAG_NEW:?missing}']) {
 assert.throws(() => plan('services:\n  a:\n    image: reg/a:1\n    environment:\n      - NEW_DB_PASSWORD\n', null,
   { name: 'new', image: 'reg/n', tag: '1', environment: [{ key: 'DB_PASSWORD', value: 'x', secret: true }] }), /NEW_DB_PASSWORD is already used by service a/, 'bare env entry');
 assert.ok(plan('services:\n  a:\n    image: reg/a:1\n    command: echo $$TAG_NEW\n', null, { name: 'new', image: 'reg/n', tag: '1' }), '$$ is a literal, not a reference');
-assert.throws(() => plan('services:\n  my-app:\n    image: r:1\n', null, { name: 'MY.APP', image: 'r', tag: '1' }), /same \.env variable names as service my-app/);
+assert.throws(() => plan('services:\n  my-app:\n    image: r:1\n', null, { name: 'MY.APP', image: 'r', tag: '1' }), /TAG_MY_APP could also be a variable of service my-app/);
 
-// --- Overlapping prefixes: `my` + APP_PASSWORD would be MY_APP_PASSWORD, which `my-app` + PASSWORD owns.
+// --- Namespaces: only a variable this request writes is checked against the TAG_<P> / <P>_... of every other service.
 const myApp = 'services:\n  my-app:\n    image: r:1\n';
 const my = { name: 'my', image: 'r', tag: '1', environment: [{ key: 'APP_PASSWORD', value: 'x', secret: true }] };
-assert.throws(() => plan(myApp, null, my), /Service my could use the same \.env variable names as service my-app \(MY_\.\.\. and MY_APP_\.\.\.\)/);
-assert.throws(() => plan('services:\n  my:\n    image: r:1\n', null, { name: 'my-app', image: 'r', tag: '1' }), /as service my \(MY_APP_\.\.\. and MY_\.\.\.\)/, 'the other way round');
-assert.throws(() => plan('services:\n  tag:\n    image: r:1\n', null, { name: 'x', image: 'r', tag: '1' }), /as service tag/, 'a service named tag owns TAG_*');
-assert.throws(() => plan('services:\n  x:\n    image: r:1\n', null, { name: 'tag', image: 'r', tag: '1' }), /as service x/, 'TAG_X belongs to x');
-assert.ok(plan('services:\n  myapp:\n    image: r:1\n', null, { name: 'my', image: 'r', tag: '1' }), 'MYAPP does not start with MY_');
-assert.ok(plan(myApp, null, { name: 'my', image: 'my:1' }), 'nothing for .env: no prefix rule');
+assert.throws(() => plan(myApp, null, my), /MY_APP_PASSWORD could also be a variable of service my-app \(it owns TAG_MY_APP and MY_APP_\.\.\.\)/);
+assert.ok(plan(myApp, null, { name: 'my', image: 'r', tag: '1' }), 'tag-only `my` next to `my-app`: TAG_MY is nobody else\'s');
+const backend = 'services:\n  backend:\n    image: r:1\n';
+assert.ok(plan(backend, null, { name: 'backend-worker', image: 'r', tag: '1' }), 'tag-only backend-worker next to backend (TAG_BACKEND_WORKER vs TAG_BACKEND)');
+assert.throws(() => plan(backend, null, { name: 'backend-worker', image: 'r', tag: '1', environment: [{ key: 'PASSWORD', value: 'x', secret: true }] }),
+  /BACKEND_WORKER_PASSWORD could also be a variable of service backend/, 'secret under the other prefix');
+const worker = 'services:\n  backend-worker:\n    image: r:1\n';
+assert.ok(plan(worker, null, { name: 'backend', image: 'r', tag: '1', environment: [{ key: 'PASSWORD', value: 'x', secret: true }] }), 'BACKEND_PASSWORD is not under BACKEND_WORKER_');
+assert.throws(() => plan(worker, null, { name: 'backend', image: 'r', tag: '1', environment: [{ key: 'WORKER_TOKEN', value: 'x', secret: true }] }),
+  /BACKEND_WORKER_TOKEN could also be a variable of service backend-worker/, 'the other way round');
+assert.throws(() => plan('services:\n  tag:\n    image: r:1\n', null, { name: 'x', image: 'r', tag: '1' }), /TAG_X could also be a variable of service tag/, 'a service named tag owns TAG_*');
+assert.ok(plan('services:\n  x:\n    image: r:1\n', null, { name: 'tag', image: 'r', tag: '1' }), 'TAG_TAG is not x\'s');
+assert.ok(plan(myApp, null, { name: 'my', image: 'my:1' }), 'nothing for .env: no namespace rule');
 
 // --- Bare build.args entries are filled from .env too.
 const buildArgs = (args) => `services:\n  a:\n    image: r:1\n    build:\n      context: .\n      args:\n${args}`;
@@ -142,29 +149,45 @@ assert.throws(() => plan(buildArgs('        TAG_NEW:\n'), null, { name: 'new', i
 assert.ok(plan(buildArgs('        - TAG_NEW=1\n'), null, { name: 'new', image: 'r', tag: '1' }), 'a literal arg is not a reference');
 
 // --- env_file that loads the stack's .env: every new .env variable would reach that service.
+// The tag then goes inline (with a note), non-secret rows stay inline, and secret rows are refused.
 const withEnvFile = (ef) => `services:\n  legacy:\n    image: r:1\n    env_file: ${ef}\n`;
-for (const ef of ['.env', './.env', '[other.env, .env]', '[{path: ./.env, required: false}]', '/srv/app/.env']) {
-  assert.throws(() => plan(withEnvFile(ef), null, { name: 'new', image: 'r', tag: '1' }, { composeDir: '/srv/app' }),
-    /service legacy loads \.env through env_file, so a new \.env variable \(TAG_NEW\) would reach it too; nothing was written/, ef);
+const inlineTag = (ef, envText = null) => plan(withEnvFile(ef), envText, { name: 'new', image: 'reg/n', tag: '1', environment: [{ key: 'TZ', value: 'UTC', secret: false }] }, { composeDir: '/srv/app' });
+for (const ef of ['.env', './.env', '[other.env, .env]', '[{path: ./.env, required: false}]', '/srv/app/.env', '${ENV_DIR}/.env', '$ENV_FILE', '[{path: "${CONF:-.}/app.env"}]']) {
+  const p = inlineTag(ef, 'A=1\n');
+  assert.deepStrictEqual(read(p.compose).services.new.image, 'reg/n:1', `${ef}: literal tag`);
+  assert.deepStrictEqual(read(p.compose).services.new.environment, ['TZ=UTC'], `${ef}: inline env`);
+  assert.strictEqual(p.env, null, `${ef}: .env untouched`);
+  assert.deepStrictEqual(p.envLines, []);
+  assert.match(p.note, /The tag is written inline \(image: reg\/n:1\) because service legacy loads it through env_file, so every new \.env variable would reach it too\./, ef);
+  assert.throws(() => plan(withEnvFile(ef), null, { name: 'new', image: 'reg/n', tag: '1', environment: [{ key: 'DB_PASSWORD', value: 'x', secret: true }] }, { composeDir: '/srv/app' }),
+    /This stack's \.env cannot hold secrets safely: service legacy loads it through env_file, so every new \.env variable would reach it too; nothing was written\. Keep DB_PASSWORD inline/, ef);
 }
-for (const ef of ['app.env', './config/.env', '/srv/other/.env', '[{path: secrets.env}]']) {
-  assert.ok(plan(withEnvFile(ef), null, { name: 'new', image: 'r', tag: '1' }, { composeDir: '/srv/app' }), `${ef} is not the stack .env`);
+for (const ef of ['app.env', './config/.env', '/srv/other/.env', '[{path: secrets.env}]', 'app$$.env']) {
+  const p = inlineTag(ef);
+  assert.strictEqual(read(p.compose).services.new.image, 'reg/n:${TAG_NEW}', `${ef} is not the stack .env`);
+  assert.strictEqual(p.note, null);
 }
-assert.strictEqual(plan(withEnvFile('.env'), 'TAG_NEW=1\n', { name: 'new', image: 'r', tag: '1' }, { composeDir: '/srv/app' }).env, null, 'a reused variable adds nothing, so it is allowed');
-// An env_file path built from variables may resolve to the stack .env: counted as loading it.
-for (const ef of ['${ENV_DIR}/.env', '$ENV_FILE', '[{path: "${CONF:-.}/app.env"}]']) {
-  assert.throws(() => plan(withEnvFile(ef), null, { name: 'new', image: 'r', tag: '1' }, { composeDir: '/srv/app' }), /service legacy loads \.env through env_file/, ef);
-}
-assert.ok(plan(withEnvFile('app$$.env'), null, { name: 'new', image: 'r', tag: '1' }, { composeDir: '/srv/app' }), '$$ is a literal $');
+
+// --- The caller can say the .env is not usable (a detected stack whose working dir is not confirmed).
+let pb = plan(stack, null, { name: 'det', image: 'reg/d', tag: '7' }, { envBlocked: 'Dockyard cannot confirm which .env project app reads' });
+assert.strictEqual(read(pb.compose).services.det.image, 'reg/d:7');
+assert.match(pb.note, /The tag is written inline \(image: reg\/d:7\) because Dockyard cannot confirm which \.env project app reads\./);
+assert.throws(() => plan(stack, null, { name: 'det', image: 'reg/d', tag: '7', environment: [{ key: 'API_KEY', value: 'k', secret: true }] }, { envBlocked: 'Dockyard cannot confirm which .env project app reads' }),
+  /cannot hold secrets safely: Dockyard cannot confirm which \.env project app reads; nothing was written/);
 
 // --- Other compose files in the same directory read the same .env.
-const sibling = { path: '/srv/app/docker-compose.admin.yml', content: 'services:\n  admin:\n    image: r:${TAG_NEW}\n    env_file: .env\n' };
+const sibling = { path: '/srv/app/docker-compose.admin.yml', content: 'services:\n  admin:\n    image: r:${TAG_NEW}\n' };
 assert.throws(() => plan(stack, null, { name: 'new', image: 'r', tag: '1' }, { composeDir: '/srv/app', siblings: [sibling] }),
   /TAG_NEW is already used by service admin of \/srv\/app\/docker-compose\.admin\.yml/);
-assert.throws(() => plan(stack, null, { name: 'other', image: 'r', tag: '1' }, { composeDir: '/srv/app', siblings: [sibling] }),
-  /service admin of \/srv\/app\/docker-compose\.admin\.yml loads \.env through env_file/);
+pb = plan(stack, null, { name: 'other', image: 'r', tag: '1' }, { composeDir: '/srv/app', siblings: [{ ...sibling, content: 'services:\n  admin:\n    image: r:1\n    env_file: .env\n' }] });
+assert.match(pb.note, /because service admin of \/srv\/app\/docker-compose\.admin\.yml loads it through env_file/);
 assert.throws(() => plan(stack, null, { name: 'admin', image: 'r', tag: '1' }, { composeDir: '/srv/app', siblings: [{ ...sibling, content: 'services:\n  admin:\n    image: r:1\n' }] }),
-  /as service admin of \/srv\/app\/docker-compose\.admin\.yml/, 'same name in a sibling file');
+  /TAG_ADMIN could also be a variable of service admin of \/srv\/app\/docker-compose\.admin\.yml/, 'same name in a sibling file');
+// Traefik router names in sibling files count too.
+const routedSibling = { path: '/srv/app/docker-compose.edge.yml', content: 'services:\n  edge:\n    image: r:1\n    labels:\n      - traefik.http.services.api.loadbalancer.server.port=80\n' };
+assert.throws(() => plan(stack, null, { name: 'api', image: 'r:1', traefik: { hosts: 'a.example.com', port: 80 } }, { composeDir: '/srv/app', siblings: [routedSibling] }),
+  /Traefik router api is already used by service edge of \/srv\/app\/docker-compose\.edge\.yml/);
+assert.ok(plan(stack, null, { name: 'api2', image: 'r:1', traefik: { hosts: 'a.example.com', port: 80 } }, { composeDir: '/srv/app', siblings: [routedSibling] }));
 
 // --- A value .env cannot hold is refused (same rule as Update Env), without echoing it.
 assert.throws(

@@ -128,15 +128,15 @@ function traefikLabels(router, traefik) {
 }
 
 // Traefik router and service names are global: refuse one that another service of this
-// stack already declares through its labels.
-function refuseRouterInUse(composeContent, router) {
-  const services = composeToJS(parseComposeDoc(composeContent))?.services;
-  if (!services || typeof services !== 'object') return;
-  for (const [svcName, svc] of Object.entries(services)) {
-    const labels = labelsToObject(svc && svc.labels);
-    const used = Object.keys(labels).some((k) => k.startsWith(`traefik.http.routers.${router}.`) || k.startsWith(`traefik.http.services.${router}.`));
-    if (used) throw new Error(`Traefik router ${router} is already used by service ${svcName} in this stack`);
-  }
+// stack, or of a compose file in the same directory, already declares through its labels.
+function refuseRouterInUse(files, router) {
+  files.forEach((file, i) => {
+    for (const [svcName, svc] of servicesOf(file)) {
+      const labels = labelsToObject(svc && svc.labels);
+      const used = Object.keys(labels).some((k) => k.startsWith(`traefik.http.routers.${router}.`) || k.startsWith(`traefik.http.services.${router}.`));
+      if (used) throw new Error(`Traefik router ${router} is already used by ${who(file, svcName, i === 0)}${i === 0 ? ' in this stack' : ''}`);
+    }
+  });
 }
 
 // Every string in a parsed compose value, nested or not.
@@ -208,19 +208,18 @@ function envFileUsers(files, composeDir) {
   return users;
 }
 
-// The .env names a service owns: TAG_<P> and <P>_<anything>. Two services must not be able
-// to produce the same name: `my-app` / `my_app` / `MY.APP` share a prefix, `my` + key
-// APP_PASSWORD gives MY_APP_PASSWORD like `my-app` + PASSWORD, and a service named `tag`
-// owns TAG_<anything>.
-function namespacesOverlap(a, b) {
-  return a === b || a.startsWith(`${b}_`) || b.startsWith(`${a}_`) || `TAG_${a}`.startsWith(`${b}_`) || `TAG_${b}`.startsWith(`${a}_`);
-}
-function refuseVarPartClash(files, name) {
-  const mine = varPart(name);
+// Every other service owns the .env names TAG_<P> and <P>_<anything> (<P> its prefix), whether
+// it uses them yet or not. A variable this request writes must not fall in one: `my_app`'s
+// TAG_MY_APP is `my-app`'s, `my` + key APP_PASSWORD gives `my-app`'s MY_APP_PASSWORD, and
+// `backend-worker` + PASSWORD gives BACKEND_WORKER_PASSWORD, which `backend` owns. A tag-only
+// `backend-worker` (TAG_BACKEND_WORKER) next to `backend` is fine.
+function refuseVarPartClash(files, name, varNames) {
   files.forEach((file, i) => {
     for (const [other] of servicesOf(file)) {
-      if ((i === 0 && other === name) || !namespacesOverlap(mine, varPart(other))) continue;
-      throw new Error(`Service ${name} could use the same .env variable names as ${who(file, other, i === 0)} (${mine}_... and ${varPart(other)}_...); choose another name`);
+      if (i === 0 && other === name) continue;
+      const theirs = varPart(other);
+      const clash = varNames.find((v) => v === `TAG_${theirs}` || v.startsWith(`${theirs}_`));
+      if (clash) throw new Error(`${clash} could also be a variable of ${who(file, other, i === 0)} (it owns TAG_${theirs} and ${theirs}_...); nothing was written. Choose another service name or key`);
     }
   });
 }
@@ -247,11 +246,29 @@ function sameEnvText(raw, value, text) {
 // files in that directory ([{ path, content }]), which read the same .env.
 // Returns { compose, env, block, envLines }: env is null when the .env is not changed;
 // envLines are the .env lines for the preview, secret values masked.
-function planAddService(composeContent, envContent, def, { composeDir = '/stack', siblings = [] } = {}) {
+function planAddService(composeContent, envContent, def, { composeDir = '/stack', siblings = [], envBlocked = null } = {}) {
   const { name } = def;
+  const files = parseFiles([{ path: 'this stack', content: composeContent }, ...siblings]);
+  const loaders = envFileUsers(files, composeDir);
+  // Why the stack's .env cannot take new variables (null when it can): a service loads it whole
+  // through env_file (every new variable would reach it), or the caller could not confirm it is
+  // the .env the stack reads (opts.envBlocked).
+  const blocked = envBlocked || (loaders.length
+    ? `${loaders.join(', ')} ${loaders.length > 1 ? 'load' : 'loads'} it through env_file, so every new .env variable would reach ${loaders.length > 1 ? 'them' : 'it'} too`
+    : null);
+  const secretKeys = envRows(def.environment).filter((r) => r.secret).map((r) => r.key);
+  if (blocked && secretKeys.length) {
+    throw new Error(`This stack's .env cannot hold secrets safely: ${blocked}; nothing was written. Keep ${secretKeys.join(', ')} inline (turn "secret" off), or add ${secretKeys.length > 1 ? 'them' : 'it'} by hand`);
+  }
+
   const vars = []; // { name, value, secret }
+  const notes = [];
   let image = def.image;
-  if (def.tag !== undefined) {
+  if (def.tag !== undefined && blocked) {
+    // Without a usable .env the tag goes in the compose file; Update Tag then edits it there.
+    image = `${def.image}:${def.tag}`;
+    notes.push(`The tag is written inline (image: ${image}) because ${blocked}.`);
+  } else if (def.tag !== undefined) {
     const v = tagVarName(name);
     image = `${def.image}:\${${v}}`;
     vars.push({ name: v, value: def.tag, secret: false });
@@ -267,7 +284,7 @@ function planAddService(composeContent, envContent, def, { composeDir = '/stack'
 
   const labels = ['com.dockyard.managed=true'];
   if (def.traefik) {
-    refuseRouterInUse(composeContent, name);
+    refuseRouterInUse(files, name);
     labels.push(...traefikLabels(name, def.traefik));
   }
 
@@ -278,10 +295,8 @@ function planAddService(composeContent, envContent, def, { composeDir = '/stack'
   if (environment.length) service.environment = environment;
 
   const compose = insertService(composeContent, name, service);
-  const files = parseFiles([{ path: 'this stack', content: composeContent }, ...siblings]);
-  if (vars.length) refuseVarPartClash(files, name);
+  if (vars.length) refuseVarPartClash(files, name, vars.map((v) => v.name));
   const referenced = referencedVars(files);
-  const loaders = envFileUsers(files, composeDir);
 
   // .env: variables are only ever added, and never ones the stack already uses, so this
   // never changes what another service reads. Only a TAG_ variable that nothing references
@@ -305,10 +320,6 @@ function planAddService(composeContent, envContent, def, { composeDir = '/stack'
         : `${v.name} is already set in .env to a different value; nothing was written. Rename the service or remove ${v.name} from .env by hand`);
     }
     if (!reused) {
-      // env_file hands every .env variable to that service as container environment.
-      if (loaders.length) {
-        throw new Error(`${loaders.join(', ')} ${loaders.length > 1 ? 'load' : 'loads'} .env through env_file, so a new .env variable (${v.name}) would reach ${loaders.length > 1 ? 'them' : 'it'} too; nothing was written. Keep the values inline, or point that env_file at another file`);
-      }
       env = updateEnvVar(env, v.name, v.value);
       envChanged = true;
     }
@@ -317,7 +328,7 @@ function planAddService(composeContent, envContent, def, { composeDir = '/stack'
 
   // Written by the same YAML 1.1 writer as the compose file (`restart: "no"` stays quoted).
   const block = insertService('services:\n', name, service);
-  return { compose, env: envChanged ? env : null, block, envLines };
+  return { compose, env: envChanged ? env : null, block, envLines, note: notes.length ? notes.join(' ') : null };
 }
 
 // True when the definition stores anything in .env (so the route reads it).
