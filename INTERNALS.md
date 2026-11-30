@@ -347,7 +347,7 @@ A row is **secret** by default when its key matches `PASS|SECRET|KEY|TOKEN|DSN` 
       - traefik.http.services.beta-backend.loadbalancer.server.port=9901
 ```
 
-One host gives ``Host(`a`)``; several are joined with `||` (in parentheses when a path prefix follows). Without a path prefix there is no `PathPrefix`; with no middleware picked there is no `middlewares` label. Middlewares are always chained in the order cors-open, gzip, body-limit, strip-api, whatever order they were ticked in. The service joins the stack's default network only (on stage: the shared external network).
+One host gives ``Host(`a`)``; several are joined with `||` (in parentheses when a path prefix follows). Without a path prefix there is no `PathPrefix`; with no middleware picked there is no `middlewares` label. Middlewares are always chained in the order cors-open, gzip, body-limit, strip-api, whatever order they were ticked in. No `networks:` key is written, so the service joins the stack's default network only: Traefik can reach it only when that default network is one Traefik is attached to (for example a stack whose default network is the shared external one).
 
 **Refused (400 before anything is read, or an error before anything is written):**
 - A name that already exists in the stack, also one the `services` map gets through `<<` ("Service X already exists in this stack").
@@ -356,7 +356,7 @@ One host gives ``Host(`a`)``; several are joined with `||` (in parentheses when 
 - Env keys outside `[A-Za-z_][A-Za-z0-9_.-]*`, a key given twice, two secret keys that map to the same variable (`db.pass` and `DB_PASS`), a secret value with a newline, a single quote or a backslash (the last two as for Update Env), and secret rows for a service name starting with a digit (it would make an invalid variable name).
 - Traefik: no host, a host that is not a hostname (letters, digits and `-` in each dot-separated label), a path prefix not matching `/[A-Za-z0-9._~/-]*`, a port outside 1–65535, an unknown middleware, `strip-api@file` without a path prefix, and a service name with a dot (it would split the label key).
 
-The older request shape (`image` with its tag, `environment` as `{ KEY: value }`) is still accepted and writes everything inline, as before.
+The older request shape (`image` with its tag, `environment` as `{ KEY: value }`) is still accepted and writes everything inline. Two differences from before: the managed label is written in list form (`- com.dockyard.managed=true`) like the rest, and the request is validated more strictly (env values and ports must be strings, `restart` must be a plain policy such as `on-failure:3`).
 
 ---
 
