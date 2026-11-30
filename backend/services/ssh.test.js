@@ -186,7 +186,7 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
         const failingCopy = 'cat() { if [ "$1" = "$tmp" ]; then printf HALF; return 1; fi; command cat "$@"; }; ';
         out = run(`${dir}/.env`, 'NEWER=1\n', undefined, failingCopy);
         assert.notStrictEqual(out.status, 0, 'a failed copy fails the write');
-        assert.match(out.stderr, /writing failed part-way; restoring the previous content/);
+        assert.match(out.stderr, /writing failed part-way; the previous content was restored/);
         assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n", 'previous content restored');
         assert.deepStrictEqual(tmpLeft(), [], 'no temp file left after a failed copy');
         // the same failure on a file that did not exist: the half-written file is removed

@@ -161,14 +161,16 @@ function writeFileCommand(remotePath, byteLength) {
     'had=0; copying=0',
     // Puts the saved content back (or removes a file that did not exist before).
     `restore() { if [ "$had" = 1 ]; then cat "$bak" > ${p}; else rm -f -- ${p}; fi; }`,
-    // A killed shell (dropped connection: SIGHUP; Dockyard's timeout closing the channel) must not
-    // leave copies of the content (maybe secrets) in $TMPDIR, nor a target cut short: killed during
-    // the in-place copy, it restores the saved content before removing the backup.
-    "trap 'if [ \"$copying\" = 1 ]; then restore; fi; cleanup; exit 1' HUP INT TERM",
+    // A shell killed by a signal (HUP/INT/TERM, or PIPE when writing to a channel that is gone) must
+    // not leave copies of the content (maybe secrets) in $TMPDIR, nor a target cut short: killed
+    // during the in-place copy, it restores the saved content before removing the backup. sshd does
+    // not signal an exec without a pty when the channel closes (e.g. Dockyard's timeout): the shell
+    // then just finishes. SIGKILL cannot be trapped.
+    "trap 'if [ \"$copying\" = 1 ]; then restore; fi; cleanup; exit 1' HUP INT TERM PIPE",
     `if ! cat > "$tmp"; then cleanup; exit 1; fi`,
     `if [ "$(wc -c < "$tmp" | tr -d ' ')" != '${n}' ]; then echo "short write: received a different size than the ${n} bytes sent; the file was not changed" >&2; cleanup; exit 1; fi`,
     `if [ -e ${p} ]; then cat ${p} > "$bak" || { echo "could not save the current file before writing; it was not changed" >&2; cleanup; exit 1; }; had=1; fi`,
-    `copying=1; if ! cat "$tmp" > ${p}; then echo "writing failed part-way; restoring the previous content" >&2; restore; cleanup; exit 1; fi; copying=0`,
+    `copying=1; if ! cat "$tmp" > ${p}; then restore; copying=0; echo "writing failed part-way; the previous content was restored" >&2; cleanup; exit 1; fi; copying=0`,
     'cleanup; exit 0',
   ].join('; ');
 }

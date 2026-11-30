@@ -139,16 +139,18 @@ function refuseRouterInUse(files, router) {
   });
 }
 
-// The compose files of the server's other stacks ({ path, content }): a service there that declares
+// The compose files of the host's other stacks ({ path, content }): a service there that declares
 // the router through its labels claims it too, even while it has no container (never started,
-// brought down, or its start timed out). A file that cannot be parsed is not guessed at.
+// brought down, or its start timed out). Returns { skipped }: the paths that could not be parsed.
 function refuseRouterInOtherStacks(files, router) {
+  const skipped = [];
   for (const f of files) {
     let parsed;
     try {
       [parsed] = parseFiles([f]);
-    } catch (err) {
-      throw new Error(`Cannot parse ${f.path} to check Traefik router ${router}, so nothing was written: ${err.message}`);
+    } catch {
+      skipped.push(f.path);
+      continue;
     }
     for (const [svcName, svc] of servicesOf(parsed)) {
       const labels = labelsToObject(svc && svc.labels);
@@ -157,6 +159,7 @@ function refuseRouterInOtherStacks(files, router) {
       }
     }
   }
+  return { skipped };
 }
 
 // Every string in a parsed compose value, nested or not.

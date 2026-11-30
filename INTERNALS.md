@@ -362,14 +362,15 @@ cat "/path/to/docker-compose.other.yml"
 # 2. Read the compose file (and .env) once more; anything changed since step 1 refuses the action
 cat "/path/to/docker-compose.yml"
 
-# 3. Only now, when a secret goes into an existing .env that group/other can read, make it
-#    private (if stat or chmod fails, nothing is written and the action is refused)
+# 3. Only now, when a secret goes into an existing .env that is not 600 (group/other can read it,
+#    or the owner cannot write it, e.g. 400), set it to 600 (if stat or chmod fails, nothing is
+#    written and the action is refused)
 stat -L -c %a "/path/to/.env"                           # e.g. 644; -L: a symlink's target, which chmod changes
 chmod 600 "/path/to/.env"
 
 # 4. Write the compose file with the new service, then the .env with the new lines.
-#    Right before the .env write it is (re)set to 600: always when it is new, and when step 3
-#    had to tighten it (step 3 may be stale by then). An .env already private (400, 700...) keeps its mode.
+#    Right before the .env write it is (re)set to 600: always when it is new, and when a
+#    secret goes into an existing one (step 3 may be stale by then).
 (write) "/path/to/docker-compose.yml"     # content sent on stdin (see "How files are written")
 touch "/path/to/.env" && chmod 600 "/path/to/.env"
 (write) "/path/to/.env"     # content sent on stdin (see "How files are written")
@@ -383,7 +384,7 @@ docker compose [-p <project>] -f "/path/to/docker-compose.yml" up -d "new-servic
 
 For a **detected** stack, steps 5 and 6 carry its compose project (`-p <project>`, from its containers' label) like every other command on it; a manual stack runs without `-p`, as before. A detected stack started from several compose files is refused (see **Commands** under Load Dashboard). A detected stack reads its `.env` from its project working directory, but Dockyard writes the `.env` next to the compose file, so its `.env` is only used when its containers' `com.docker.compose.project.working_dir` equals the compose file's directory. When it differs, or cannot be known (no project, no containers), the stack's `.env` is treated as unusable (see **When the .env cannot be used** below). A service with everything inline needs no `.env` and is not checked.
 
-If the check or `up` fails, **both** files get their previous content back (a `.env` this action created is removed) and the error is returned (see **Validate and roll back** under Update Environment Variable). The exception is an `up` that the server does not answer in time: then nobody knows whether it finished, so the files are left as written ("Deploy outcome unknown ...") and need checking by hand. A `chmod 600` is never undone: when step 3 changed the mode and the write is then rolled back, the error ends with "/path/to/.env was set from mode 644 to 600 before the write and stays 600." Create holds the stack lock from step 1 to the end of `up` and any rollback; a preview does not take it. When step 3 changed the mode, the result says so (".env was mode 644; it was set to 600 because it now holds secrets."). Step 2 catches edits made on the server outside Dockyard between the read and the write (the lock only keeps out this Dockyard process): "The stack's files changed while Add Service was running; nothing was written. Try again"; no chmod has happened then.
+If the check or `up` fails, **both** files get their previous content back (a `.env` this action created is removed) and the error is returned (see **Validate and roll back** under Update Environment Variable). The exception is an `up` that the server does not answer in time: then nobody knows whether it finished, so the files are left as written ("Deploy outcome unknown ...") and need checking by hand. A `chmod 600` is never undone: when step 3 changed the mode and the write is then rolled back, the error ends with "/path/to/.env was set from mode 644 to 600 before the write and stays 600." Create holds the stack lock from step 1 to the end of `up` and any rollback; a preview does not take it. When step 3 changed the mode, the result says so (".env was mode 644; it was set to 600 because it now holds secrets."). Step 2 catches edits made on the server outside Dockyard between the read and the write (the lock only keeps out this Dockyard process): 409 "The stack's files changed while Add Service was running; nothing was written. Try again" (also 409 when a compose file sharing the .env changed); no chmod has happened then.
 
 What goes where (`<SERVICE>` is the service name upper-cased, every character other than `A-Z0-9` turned into `_`; `beta-backend` → `BETA_BACKEND`):
 
@@ -426,7 +427,7 @@ One host gives ``Host(`a`)``; several are joined with `||` (in parentheses when 
 
 **Refused (400 before anything is read, or an error before anything is written):**
 - A name that already exists in the stack, also one the `services` map gets through `<<` ("Service X already exists in this stack"). Names are compared as written: under YAML 1.1 an unquoted `on:`, `yes:`, `null:` or `1:` key parses as a boolean, null or number, and still counts as the service `on`, `yes`, `null` or `1`.
-- A Traefik router or service name that another service of this stack, or of a compose file in the same directory, already declares in its labels ("Traefik router X is already used by service Y in this stack" / "... by service Y of /path/other.yml"), or that any container on the host already carries (`docker ps -a` labels, any stack or directory: "Traefik router X is already used by container C on this server"), or that a service in the compose file of any other stack row on the same host declares (every env row whose host matches, ignoring case and spaces; it counts even with no container: never started, brought down, or its start timed out): "Traefik router X is already used by service Y of /path/other.yml. Choose another service name." A file there that cannot be read or parsed refuses the action. Since router names are global on the host, a Create with Traefik also holds a per-host router lock (env rows with the same host share it) around this check and the deploy, so two stacks cannot both pass the check for the same name; it is always taken outside the stack lock (one fixed order, no deadlock). The Preview snapshot also covers whether the stack's `.env` can be used, so Create is refused if that changed since the preview.
+- A Traefik router or service name that another service of this stack, or of a compose file in the same directory, already declares in its labels ("Traefik router X is already used by service Y in this stack" / "... by service Y of /path/other.yml"), or that any container on the host already carries (`docker ps -a` labels, any stack or directory: "Traefik router X is already used by container C on this server"), or that a service in the compose file of any other stack row on the same host declares (every env row whose host text matches, ignoring case and spaces, so an IP and a hostname of one machine do not match; a file in this stack's directory under another env row counts too; it counts even with no container: never started, brought down, or its start timed out): "Traefik router X is already used by service Y of /path/other.yml. Choose another service name." A file there that cannot be read (a stale row whose directory was removed, another user's directory) or parsed does not block the action: it is skipped and named in the note ("Could not read ... to check Traefik router X there; check by hand ..."). The files are read in parallel (at most 8 at once per connection). Since router names are global on the host, a Create with Traefik also holds a per-host router lock (env rows with the same host share it) around this check and the deploy, so two stacks cannot both pass the check for the same name; it is always taken outside the stack lock (one fixed order, no deadlock). The Preview snapshot also covers whether the stack's `.env` can be used, so Create is refused if that changed since the preview.
 - A repository that already carries a tag or digest (`:` or `@` in its last path segment, outside `${...}`); a tag outside Docker's `[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}`.
 - Env keys outside `[A-Za-z_][A-Za-z0-9_.-]*`, a key given twice, two secret keys that map to the same variable (`db.pass` and `DB_PASS`), a secret value with a newline, a single quote or a backslash (the last two as for Update Env), and secret rows for a service name starting with a digit (it would make an invalid variable name).
 - Traefik: hosts that are neither a string nor a list of strings, no host, a host that is not a hostname (letters, digits and `-` in each dot-separated label), a path prefix not matching `/[A-Za-z0-9._~/-]*`, a port outside 1–65535, an unknown middleware, `strip-api@file` without a path prefix, and a service name with a dot (it would split the label key).
@@ -543,11 +544,11 @@ bak=$(mktemp) || { rm -f -- "$tmp"; exit 1; }
 cleanup() { rm -f -- "$tmp" "$bak"; }
 had=0; copying=0
 restore() { if [ "$had" = 1 ]; then cat "$bak" > '/path/to/file'; else rm -f -- '/path/to/file'; fi; }
-trap 'if [ "$copying" = 1 ]; then restore; fi; cleanup; exit 1' HUP INT TERM
+trap 'if [ "$copying" = 1 ]; then restore; fi; cleanup; exit 1' HUP INT TERM PIPE
 if ! cat > "$tmp"; then cleanup; exit 1; fi
 if [ "$(wc -c < "$tmp" | tr -d ' ')" != 'N' ]; then echo "short write: received a different size than the N bytes sent; the file was not changed" >&2; cleanup; exit 1; fi
 if [ -e '/path/to/file' ]; then cat '/path/to/file' > "$bak" || { echo "could not save the current file before writing; it was not changed" >&2; cleanup; exit 1; }; had=1; fi
-copying=1; if ! cat "$tmp" > '/path/to/file'; then echo "writing failed part-way; restoring the previous content" >&2; restore; cleanup; exit 1; fi; copying=0
+copying=1; if ! cat "$tmp" > '/path/to/file'; then restore; copying=0; echo "writing failed part-way; the previous content was restored" >&2; cleanup; exit 1; fi; copying=0
 cleanup; exit 0
 ```
 
@@ -556,7 +557,7 @@ cleanup; exit 0
 3. **Save the current file:** when the target exists, its content is first copied to a second private temp file; if that fails, nothing is written.
 4. **Copy in place:** `cat "$tmp" > target` rewrites the existing file, so it keeps its inode, owner, group, mode, hard links and bind mounts; a symlinked target is written through.
 5. **Restore on failure:** if that copy fails part-way (disk full, I/O error), or the shell is killed while it runs (the `trap`, with `copying=1`), the saved content is put back; a target that did not exist before is removed. Only a SIGKILL (which no trap can catch) can still leave it cut short.
-6. **Exit status:** both temp files are removed on every path, also when the shell is killed (a `trap` on HUP/INT/TERM covers a dropped connection or Dockyard's timeout closing the channel, so no copy of a `.env` is left in `$TMPDIR`); the command exits 0 only when the new content is in place, 1 otherwise (the message is on stderr and fails the action).
+6. **Exit status:** both temp files are removed on every path, also when the shell is killed by a signal (a `trap` on HUP/INT/TERM/PIPE, so no copy of a `.env` is left in `$TMPDIR`; the restore runs before the message, so a closed stderr cannot stop it). sshd does not signal an exec without a pty when its channel closes (e.g. Dockyard's timeout), so such a shell simply finishes the write; only SIGKILL escapes the trap; the command exits 0 only when the new content is in place, 1 otherwise (the message is on stderr and fails the action).
 
 Needs only POSIX tools (`mktemp`, `cat`, `wc`, `tr`) and a writable `$TMPDIR`.
 

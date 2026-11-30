@@ -38,16 +38,17 @@ function sameDirFiles(server, stack) {
 // Traefik router names are global on a Docker host, and several env rows may point at one host.
 const hostKey = (server) => String(server.host || '').trim().toLowerCase();
 
-// Every compose file of every stack row on this host (any env row with the same host) outside
-// this stack's directory: those in it are the stack's own file and its siblings, checked already.
-function otherStackFiles(server, stack) {
-  const dir = path.dirname(path.normalize(stack.path));
+// Every compose file of every stack row on this host (any env row whose host text matches; an IP
+// and a hostname of one machine do not match) except the stack's own file and `checked` (its
+// siblings, read and checked already). A file in this directory under another env row is included.
+function otherStackFiles(server, stack, checked) {
+  const skip = new Set([path.normalize(stack.path), ...checked]);
   const rows = db.prepare('SELECT cs.*, s.host AS server_host FROM compose_stacks cs JOIN servers s ON s.id = cs.server_id ORDER BY cs.id').all()
     .filter((row) => row.server_id === server.id || hostKey({ host: row.server_host }) === hostKey(server));
   const files = new Set();
   for (const row of rows) {
     if (row.id === stack.id) continue;
-    rowFiles(row).map((f) => path.normalize(f)).filter((f) => path.dirname(f) !== dir).forEach((f) => files.add(f));
+    rowFiles(row).map((f) => path.normalize(f)).filter((f) => !skip.has(f)).forEach((f) => files.add(f));
   }
   return [...files];
 }
@@ -127,10 +128,10 @@ function requestDigest(server, stack, def) {
   return crypto.createHmac('sha256', REQUEST_KEY).update(canonical).digest('hex');
 }
 
-// Secrets must not land in a .env other users can read. Returns null when the existing .env
-// is already private (no group/other bits), else its current mode (e.g. '644'); with
-// `fix`, also runs chmod 600 and throws if that fails (nothing has been written yet). The
-// chmod is not undone if the action is rolled back afterwards.
+// Secrets must not land in a .env other users can read, and Dockyard must be able to write it.
+// Returns null when the existing .env is already 600, else its current mode (e.g. '644', or
+// '400' which the owner cannot write); with `fix`, also runs chmod 600 and throws if that fails
+// (nothing has been written yet). The chmod is not undone if the action is rolled back afterwards.
 async function privateEnvMode(conn, envPath, fix) {
   const quoted = shellQuote(envPath);
   let mode;
@@ -141,12 +142,13 @@ async function privateEnvMode(conn, envPath, fix) {
   }
   // stat prints no leading zeros: mode 000 is `0`, 040 is `40`.
   if (!/^[0-7]{1,4}$/.test(mode)) throw new Error(`Cannot check the permissions of ${envPath} (stat printed ${JSON.stringify(mode)}), so no secret was written`);
-  if ((parseInt(mode, 8) & 0o077) === 0) return null;
+  if (parseInt(mode, 8) === 0o600) return null;
   if (fix) {
     try {
       await exec(conn, `chmod 600 ${quoted}`);
     } catch (err) {
-      throw new Error(`${envPath} is readable by other users (mode ${mode}) and chmod 600 failed, so no secret was written: ${err.message}`);
+      const why = parseInt(mode, 8) & 0o077 ? 'is readable by other users' : 'is not owner read-write';
+      throw new Error(`${envPath} ${why} (mode ${mode}) and chmod 600 failed, so no secret was written: ${err.message}`);
     }
   }
   return mode;
@@ -220,21 +222,21 @@ router.post('/:env/:stackIdx', async (req, res) => {
         }
         if (content !== null) siblings.push({ path: file, content });
       }
+      let routerNote = null;
       if (def.traefik) {
         await refuseRouterOnHost(conn, def.name);
-        const others = [];
-        for (const file of otherStackFiles(server, stack)) {
-          let content;
-          try {
-            content = await readOptionalFile({ exec, readFile }, conn, file);
-          } catch (err) {
-            throw new Error(`Cannot read ${file} to check Traefik router ${def.name}, so nothing was written: ${err.message}`);
-          }
-          if (content !== null) others.push({ path: file, content });
-        }
-        refuseRouterInOtherStacks(others, def.name);
+        // Other stacks' files only add to the container check above: one that cannot be read (a
+        // stale row whose directory was removed, another user's directory) or parsed is skipped
+        // and named in the note, so it cannot block every routed Add Service on the host.
+        const files = otherStackFiles(server, stack, siblings.map((s) => s.path).concat(sameDirFiles(server, stack)));
+        const read = await Promise.all(files.map((file) => readOptionalFile({ exec, readFile }, conn, file)
+          .then((content) => ({ path: file, content }), () => ({ path: file, unreadable: true }))));
+        const { skipped } = refuseRouterInOtherStacks(read.filter((f) => !f.unreadable && f.content !== null), def.name);
+        const notChecked = read.filter((f) => f.unreadable).map((f) => f.path).concat(skipped);
+        if (notChecked.length) routerNote = `Could not read ${notChecked.join(', ')} to check Traefik router ${def.name} there; check by hand that no service in ${notChecked.length > 1 ? 'them' : 'it'} declares it.`;
       }
-      return { composeContent, envContent, siblings, snapshot: snapshotOf(composeContent, envContent, siblings, envBlocked), ...planAddService(composeContent, envContent, def, { composeDir, siblings, envBlocked }) };
+      const planned = planAddService(composeContent, envContent, def, { composeDir, siblings, envBlocked });
+      return { composeContent, envContent, siblings, snapshot: snapshotOf(composeContent, envContent, siblings, envBlocked), ...planned, note: [planned.note, routerNote].filter(Boolean).join(' ') || null };
     };
     // An existing .env that gets a secret is made private (600) first; a new one is created 600.
     const tightens = (p) => p.env !== null && p.envContent !== null && p.envLines.some((l) => l.secret && !l.reused);
@@ -255,23 +257,22 @@ router.post('/:env/:stackIdx', async (req, res) => {
       const composeNow = await readFile(conn, stack.path);
       const envNow = usesEnv ? await readOptionalFile({ exec, readFile }, conn, envPath) : null;
       if (composeNow !== p.composeContent || (usesEnv && envNow !== p.envContent)) {
-        throw new Error("The stack's files changed while Add Service was running; nothing was written. Try again");
+        throw Object.assign(new Error("The stack's files changed while Add Service was running; nothing was written. Try again"), { status: 409 });
       }
       // The compose files sharing the .env fed the variable and router checks: they must not have
       // changed either (one edited meanwhile could start using a name this request writes).
       for (const s of p.siblings || []) {
         const now = await readOptionalFile({ exec, readFile }, conn, s.path);
         if (now !== s.content) {
-          throw new Error(`${s.path}, which shares this stack's .env, changed while Add Service was running; nothing was written. Try again`);
+          throw Object.assign(new Error(`${s.path}, which shares this stack's .env, changed while Add Service was running; nothing was written. Try again`), { status: 409 });
         }
       }
-      // Only now, with the write about to happen, is a readable .env made private.
+      // Only now, with the write about to happen, is the .env made 600.
       const changedMode = tightens(p) ? await privateEnvMode(conn, envPath, true) : null;
       note = joinNotes(p.note, modeNote(changedMode, true));
       const files = [{ path: stack.path, previous: p.composeContent, next: p.compose }];
-      // 600 is enforced again right before the write only when this request had to tighten it: an
-      // .env already private (400, 700...) keeps its mode.
-      if (p.env !== null) files.push({ path: envPath, previous: p.envContent, next: p.env, createMode: '600', ensureMode: changedMode ? '600' : undefined });
+      // ...and set to 600 again right before the .env write (the check above may be stale by then).
+      if (p.env !== null) files.push({ path: envPath, previous: p.envContent, next: p.env, createMode: '600', ensureMode: tightens(p) ? '600' : undefined });
       try {
         await applyComposeChange({ conn, exec, readFile, writeFile }, {
           dc, stackPath: stack.path, project: composeProject(stack), files, upArgs: shellQuote(name),
