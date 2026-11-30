@@ -56,8 +56,14 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
   const restore = async () => {
     const failures = [];
     const skipped = [];
-    for (const { file: f, done } of [...written].reverse()) {
+    for (const { file: f, done, contentAttempted } of [...written].reverse()) {
       try {
+        // Only the permission step ran (touch/chmod failed before any content was sent): the
+        // content is untouched, so nothing to restore — except a file that step created.
+        if (!contentAttempted) {
+          if (f.previous === null) await exec(conn, `rm -f ${shellQuote(f.path)}`);
+          continue;
+        }
         // A failed write leaves unknown content (maybe truncated): always undo it.
         if (done && (await readOptionalFile({ exec, readFile }, conn, f.path)) !== f.next) {
           skipped.push(`${f.path} changed since this action wrote it; left as is`);
@@ -79,12 +85,13 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
 
   try {
     for (const f of files) {
-      const entry = { file: f, done: false };
+      const entry = { file: f, done: false, contentAttempted: false };
       written.push(entry); // before the write: a failed write may already have truncated the file
       const mode = f.ensureMode || (f.previous === null && f.createMode);
       if (mode) {
         await exec(conn, `touch ${shellQuote(f.path)} && chmod ${shellQuote(mode)} ${shellQuote(f.path)}`);
       }
+      entry.contentAttempted = true;
       await writeFile(conn, f.path, f.next);
       entry.done = true;
     }
