@@ -142,8 +142,9 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
     assert.ok(!seen[0].command.includes('p$ss') && !seen[0].command.includes(Buffer.from(secret).toString('base64')), 'content not in argv');
     await assert.rejects(writeFile(writer(1), '/x', 'y'), (err) => err.exitCode === 1 && /Permission denied/.test(err.message));
 
-    // The real command through a POSIX shell: content replaced via temp file + mv, mode kept,
-    // a symlinked target written through (the link survives), no temp file left behind.
+    // The real command through a POSIX shell: content copied in place from a size-checked temp
+    // file, mode kept, a symlinked target written through (the link survives), and no temp file
+    // left behind in $TMPDIR (a dedicated, empty one) on success or on any failure.
     const { spawnSync } = require('child_process');
     if (spawnSync('sh', ['-c', 'exit 0']).status !== 0) {
       console.log('ssh: real-shell writeFile checks SKIPPED (no sh found)');
@@ -152,19 +153,52 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
       const os = require('os');
       const pathMod = require('path');
       const dir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'dockyard-write-')).replace(/\\/g, '/');
-      const run = (target, input, len = Buffer.byteLength(input)) => spawnSync('sh', ['-c', writeFileCommand(target, len)], { input, encoding: 'utf8' });
+      const tmpDir = `${dir}/tmp`;
+      fs.mkdirSync(tmpDir);
+      const env = { ...process.env, TMPDIR: tmpDir };
+      // `prefix` runs before the command in the same shell (e.g. a function that replaces a tool).
+      const run = (target, input, len = Buffer.byteLength(input), prefix = '') => spawnSync('sh', ['-c', `${prefix}${writeFileCommand(target, len)}`], { input, encoding: 'utf8', env });
+      const tmpLeft = () => fs.readdirSync(tmpDir);
       try {
+        // Positive control: mktemp in this shell really creates its files in our TMPDIR, so the
+        // "nothing left" checks below are not vacuous.
+        const probe = spawnSync('sh', ['-c', 'mktemp'], { encoding: 'utf8', env });
+        assert.strictEqual(probe.status, 0, probe.stderr);
+        assert.strictEqual(tmpLeft().length, 1, 'mktemp uses TMPDIR');
+        for (const f of tmpLeft()) fs.rmSync(`${tmpDir}/${f}`);
+
         fs.writeFileSync(`${dir}/.env`, 'OLD=1\n');
         fs.chmodSync(`${dir}/.env`, 0o600);
         let out = run(`${dir}/.env`, "NEW='x y'\n");
         assert.strictEqual(out.status, 0, out.stderr);
         assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n");
         if (process.platform !== 'win32') assert.strictEqual(fs.statSync(`${dir}/.env`).mode & 0o777, 0o600, 'mode kept');
+        assert.deepStrictEqual(tmpLeft(), [], 'no temp file left after success');
         // a short read (connection dropped: fewer bytes than announced) leaves the target untouched
         out = run(`${dir}/.env`, 'PART', 99);
         assert.notStrictEqual(out.status, 0, 'refused when the byte count does not match');
         assert.match(out.stderr, /short write/, 'says why');
         assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n", 'target unchanged');
+        assert.deepStrictEqual(tmpLeft(), [], 'no temp file left after a short write');
+        // the in-place copy fails part-way (disk full, I/O error): `cat "$tmp"` is replaced by one
+        // that writes a few bytes and fails. The target was truncated and half-written by then;
+        // the saved copy is put back.
+        const failingCopy = 'cat() { if [ "$1" = "$tmp" ]; then printf HALF; return 1; fi; command cat "$@"; }; ';
+        out = run(`${dir}/.env`, 'NEWER=1\n', undefined, failingCopy);
+        assert.notStrictEqual(out.status, 0, 'a failed copy fails the write');
+        assert.match(out.stderr, /writing failed part-way; restoring the previous content/);
+        assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n", 'previous content restored');
+        assert.deepStrictEqual(tmpLeft(), [], 'no temp file left after a failed copy');
+        // the same failure on a file that did not exist: the half-written file is removed
+        out = run(`${dir}/new.env`, 'NEWER=1\n', undefined, failingCopy);
+        assert.notStrictEqual(out.status, 0);
+        assert.ok(!fs.existsSync(`${dir}/new.env`), 'no half-written new file');
+        assert.deepStrictEqual(tmpLeft(), [], 'no temp file left');
+        // a target whose directory does not exist: the copy cannot even open it
+        out = run(`${dir}/missing-dir/.env`, 'X=1\n');
+        assert.notStrictEqual(out.status, 0);
+        assert.ok(!fs.existsSync(`${dir}/missing-dir`));
+        assert.deepStrictEqual(tmpLeft(), [], 'no temp file left when the target cannot be opened');
         let linked = false;
         try { fs.writeFileSync(`${dir}/real.env`, 'A=1\n'); fs.symlinkSync(`${dir}/real.env`, `${dir}/link.env`); linked = fs.lstatSync(`${dir}/link.env`).isSymbolicLink(); } catch { /* no symlinks here */ }
         if (linked) {
@@ -172,6 +206,7 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
           assert.strictEqual(out.status, 0, out.stderr);
           assert.ok(fs.lstatSync(`${dir}/link.env`).isSymbolicLink(), 'the link is kept');
           assert.strictEqual(fs.readFileSync(`${dir}/real.env`, 'utf8'), 'A=2\n', 'written through to the target');
+          assert.deepStrictEqual(tmpLeft(), [], 'no temp file left');
         } else console.log('ssh: real-shell symlink write check SKIPPED (cannot create symlinks here)');
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
