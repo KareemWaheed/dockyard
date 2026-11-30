@@ -3,14 +3,53 @@ const { spawn } = require('child_process');
 const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const db = require('../db');
 const { connect, exec } = require('../services/ssh');
-const { parseBatchInspect } = require('../services/docker');
-const { groupContainers, syncDetectedStacks, rowsNeedingProject, resolveRowProject } = require('../services/stacks');
+const { parseComposePs, parseBatchInspect } = require('../services/docker');
+const { groupContainers, syncDetectedStacks } = require('../services/stacks');
+const { recordOccupied } = require('../services/stack-presence');
 const { getNote } = require('../notes');
 const { decryptField } = require('../encryption');
 const { shellQuote } = require('../services/shell');
 const { rejectDisabledEnv } = require('../services/server-enabled');
 
 router.param('env', rejectDisabledEnv);
+
+// Runs fn over items, at most `limit` at a time (one SSH connection, a few channels).
+async function eachLimited(items, limit, fn) {
+  let next = 0;
+  const worker = async () => { while (next < items.length) await fn(items[next++]); };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+// Every container on the host, inspected in one call. A container that went away after `ps`
+// (e.g. during a recreate) makes `docker inspect` exit 1, but it still prints the others: that
+// output is used. Output that does not parse lists again once; after that the poll fails with
+// inspect's own error (without labels every container would look standalone).
+async function listContainers(conn) {
+  const once = async () => {
+    const ids = (await exec(conn, 'docker ps -a --no-trunc --format "{{.ID}}"')).split('\n').map((s) => s.trim()).filter(Boolean);
+    if (!ids.length) return [];
+    let out;
+    let stderr = '';
+    try {
+      out = await exec(conn, `docker inspect ${ids.map(shellQuote).join(' ')}`);
+    } catch (err) {
+      if (err.stdout === undefined) throw err;
+      out = err.stdout;
+      stderr = (err.stderr || '').trim();
+    }
+    try {
+      return Object.entries(parseBatchInspect(out)).map(([name, info]) => ({ name, ...info }));
+    } catch {
+      throw new Error(`docker inspect output could not be read${stderr ? `: ${stderr}` : ` (${out.trim().slice(0, 200) || 'empty'})`}`);
+    }
+  };
+  try {
+    return await once();
+  } catch (err) {
+    if (!/^docker inspect output could not be read/.test(err.message)) throw err;
+    return once();
+  }
+}
 
 router.get('/:env/containers', async (req, res) => {
   const { env } = req.params;
@@ -37,40 +76,27 @@ router.get('/:env/containers', async (req, res) => {
 
   try {
     const conn = await connect(env, serverCfg);
-    // One `docker ps -a` + one batch inspect for the whole host; containers are grouped into
-    // stacks by their compose labels (services/stacks.js), so stacks need not be registered.
-    // A container that went away after `ps` (e.g. during a recreate) makes `docker inspect`
-    // exit 1, but it still prints the others: ignore the exit code and use what it printed.
-    const listContainers = async () => {
-      const ids = (await exec(conn, 'docker ps -a --no-trunc --format "{{.ID}}"')).split('\n').map((s) => s.trim()).filter(Boolean);
-      if (!ids.length) return [];
-      const inspectMap = parseBatchInspect(await exec(conn, `docker inspect ${ids.map(shellQuote).join(' ')} 2>/dev/null; true`));
-      return Object.entries(inspectMap).map(([name, info]) => ({ name, ...info }));
-    };
-    // Output that does not parse: list again once. No fallback after that: without labels
-    // every container would look standalone.
-    let containers;
-    try {
-      containers = await listContainers();
-    } catch (err) {
-      if (!(err instanceof SyntaxError)) throw err;
-      containers = await listContainers();
-    }
-
-    // Manual rows that no container points at by its labels (another spelling of the path, a
-    // symlinked directory, containers from an old Compose): resolve their project on the
-    // server, once per poll, so they can claim that project's containers.
     const dc = composeCmd(server);
-    const resolved = new Map();
-    const before = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
-    for (const row of rowsNeedingProject(containers, before)) {
-      const r = await resolveRowProject(exec, conn, dc, row);
-      if (r) resolved.set(row.id, r);
-    }
+    // Manual rows work as they always have: their containers are what `compose ps` lists.
+    // A failed ps is shown on that stack (and keeps its containers from being detected).
+    const manualRows = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? AND auto = 0').all(server.id);
+    const manual = new Map();
+    await eachLimited(manualRows, 4, async (row) => {
+      try {
+        manual.set(row.id, { list: parseComposePs(await exec(conn, `${dc} -f ${shellQuote(row.path)} ps --all --format json`)) });
+      } catch (err) {
+        manual.set(row.id, { error: err.message });
+      }
+    });
 
-    syncDetectedStacks(db, server.id, containers, resolved);
+    // Every other container: one `docker ps -a` + one batch inspect for the whole host, grouped
+    // into detected stacks by their compose labels (services/stacks.js).
+    const containers = await listContainers(conn);
+
+    syncDetectedStacks(db, server.id, containers, manual);
     const rows = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
-    const { stacks, standalone } = groupContainers(containers, rows, { note: (name) => getNote(env, name), resolved });
+    const { stacks, standalone, occupied } = groupContainers(containers, rows, { note: (name) => getNote(env, name), manual });
+    recordOccupied(server.id, occupied);
 
     res.json({ env, stacks, standalone });
   } catch (err) {
