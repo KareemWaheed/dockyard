@@ -373,6 +373,18 @@ server.listen(0, async () => {
     res = await post(port, { ...snapSvc, snapshot: fresh });
     assert.strictEqual(res.status, 200, await res.text());
 
+    // dryRun must be a boolean: the string "false" is refused, nothing runs or is written
+    calls.exec.length = 0;
+    calls.ops.length = 0;
+    for (const bad of ['false', 'true', 0, null]) {
+      res = await post(port, { ...snapSvc, name: 'dry', dryRun: bad });
+      assert.strictEqual(res.status, 400, `dryRun ${JSON.stringify(bad)}`);
+      assert.match((await res.json()).error, /dryRun must be true or false/);
+    }
+    assert.strictEqual(calls.exec.length, 0, 'nothing ran');
+    assert.strictEqual(calls.ops.length, 0, 'nothing read or written');
+    assert.ok(!yaml.load(files[STACK]).services.dry, 'no service added');
+
     // invalid Traefik input is refused before anything is read
     calls.exec.length = 0;
     res = await post(port, { ...routed, name: 'other', traefik: { ...routed.traefik, port: 70000 } });

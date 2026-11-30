@@ -142,6 +142,8 @@ router.post('/:env/:stackIdx', async (req, res) => {
   };
 
   const { name, image, tag, ports, environment, restart, traefik, dryRun, snapshot } = req.body || {};
+  // Only a real boolean: a string "false" must not run a preview (or, worse, read as true).
+  if (dryRun !== undefined && typeof dryRun !== 'boolean') return res.status(400).json({ error: 'dryRun must be true or false' });
   const def = { name, image, tag, ports, environment, restart, traefik: traefik || undefined };
   const invalid = validateAddService(def);
   if (invalid) return res.status(400).json({ error: invalid });
@@ -180,7 +182,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
     const tightens = (p) => p.env !== null && p.envContent !== null && p.envLines.some((l) => l.secret && !l.reused);
     const modeNote = (mode, done) => (mode ? `.env was mode ${mode}; ${done ? 'it was set' : 'it will be set'} to 600 because it now holds secrets.` : null);
     const joinNotes = (...notes) => notes.filter(Boolean).join(' ') || null;
-    if (dryRun) {
+    if (dryRun === true) {
       const p = await plan();
       const mode = tightens(p) ? await privateEnvMode(conn, envPath, false) : null;
       return res.json({ ok: true, preview: { yaml: p.block, env: p.envLines, note: joinNotes(p.note, modeNote(mode, false)), snapshot: p.snapshot } });
