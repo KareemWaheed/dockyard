@@ -252,8 +252,9 @@ router.post('/:env/:stackIdx', async (req, res) => {
     });
     // Traefik router names are global on the host, so the router check and the deploy that adds
     // the router must not overlap with another stack's: a per-server lock, always taken outside
-    // the stack lock (one fixed order, so two requests never wait on each other's lock).
-    await (def.traefik ? withStackLock(`${env}\0traefik-routers`, create) : create());
+    // the stack lock (one fixed order, so two requests never wait on each other's lock). Its key has
+    // two NUL separators, so it can never equal a stack key (`<env>\0<dir>`; a path has no NUL).
+    await (def.traefik ? withStackLock(`${env}\0\0traefik-routers`, create) : create());
     res.json(note ? { ok: true, note } : { ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
