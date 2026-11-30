@@ -6,16 +6,19 @@ const path = require('path').posix;
 // empty file that would then be overwritten. Missing is decided by an exit code, never by
 // the text of an error message (which depends on the locale): 3 only when the file does not
 // exist AND its directory exists and can be searched. `test -e` alone also fails for a file
-// in a directory we cannot enter, which must not pass for "missing".
+// in a directory we cannot enter, which must not pass for "missing". A symlink whose target
+// is missing is refused (5): treating it as missing would make the next write follow the link
+// and create a file outside the stack directory.
 const MISSING_EXIT = 3;
 async function readOptionalFile({ exec }, conn, remotePath) {
   const file = shellQuote(remotePath);
   const dir = shellQuote(path.dirname(remotePath));
   try {
-    return await exec(conn, `if [ -e ${file} ]; then cat ${file}; elif [ -d ${dir} ] && [ -x ${dir} ]; then exit ${MISSING_EXIT}; else exit 4; fi`);
+    return await exec(conn, `if [ -e ${file} ]; then cat ${file}; elif [ -L ${file} ]; then exit 5; elif [ -d ${dir} ] && [ -x ${dir} ]; then exit ${MISSING_EXIT}; else exit 4; fi`);
   } catch (err) {
     if (err.exitCode === MISSING_EXIT) return null;
     if (err.exitCode === 4) throw new Error(`Cannot read ${remotePath}: its directory is missing or not accessible`);
+    if (err.exitCode === 5) throw new Error(`${remotePath} is a symlink to a missing file; fix or remove it by hand`);
     throw err;
   }
 }
@@ -39,7 +42,9 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
   const compose = `${dc} -f ${shellQuote(stackPath)}`;
   const limited = (seconds, cmd) => `timeout --kill-after=30s ${seconds}s ${cmd}`;
   const localWait = (seconds) => ({ timeoutMs: (seconds + 60) * 1000 });
-  const killedNote = (err, seconds) => (TIMEOUT_EXIT_CODES.includes(err.exitCode) ? `It was stopped on the server after ${seconds}s (timeout). ` : '');
+  // 124/137 is what `timeout` returns after killing the command, but a command killed for another
+  // reason (e.g. out of memory) can exit 137 too, so the note says "probably".
+  const killedNote = (err, seconds) => (TIMEOUT_EXIT_CODES.includes(err.exitCode) ? `Exit ${err.exitCode}: probably stopped by the server's ${seconds}s timeout. ` : '');
   const written = []; // { file, done }: done is false while (or if) the write itself fails
 
   const restore = async () => {

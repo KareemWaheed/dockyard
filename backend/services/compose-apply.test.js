@@ -50,10 +50,12 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
   const exitWith = (code, text) => async () => { throw Object.assign(new Error(`Command failed (exit ${code}): ${text}`), { exitCode: code }); };
   const probes = [];
   assert.strictEqual(await readOptionalFile({ exec: async (_c, cmd) => { probes.push(cmd); return exitWith(3, '')(); } }, {}, "/x/it's/.env"), null);
-  assert.deepStrictEqual(probes, ["if [ -e '/x/it'\\''s/.env' ]; then cat '/x/it'\\''s/.env'; elif [ -d '/x/it'\\''s' ] && [ -x '/x/it'\\''s' ]; then exit 3; else exit 4; fi"], 'paths are shell-quoted');
+  assert.deepStrictEqual(probes, ["if [ -e '/x/it'\\''s/.env' ]; then cat '/x/it'\\''s/.env'; elif [ -L '/x/it'\\''s/.env' ]; then exit 5; elif [ -d '/x/it'\\''s' ] && [ -x '/x/it'\\''s' ]; then exit 3; else exit 4; fi"], 'paths are shell-quoted');
   assert.strictEqual(await readOptionalFile({ exec: exitWith(3, 'Datei oder Verzeichnis nicht gefunden') }, {}, '/x/.env'), null);
   // `test -e` also fails for a file in a directory we cannot enter: not "missing", thrown.
   await assert.rejects(readOptionalFile({ exec: exitWith(4, '') }, {}, '/x/.env'), /Cannot read \/x\/\.env: its directory is missing or not accessible/);
+  // A symlink to a missing file is refused: the next write would follow it out of the stack dir.
+  await assert.rejects(readOptionalFile({ exec: exitWith(5, '') }, {}, '/x/.env'), /\/x\/\.env is a symlink to a missing file/);
   await assert.rejects(readOptionalFile({ exec: exitWith(1, 'No such file or directory') }, {}, '/x/.env'), /exit 1/, 'cat failing is thrown');
   await assert.rejects(readOptionalFile({ exec: exitWith(255, 'No such file or directory') }, {}, '/x/.env'), /exit 255/);
   await assert.rejects(readOptionalFile({ exec: async () => { throw new Error('Timed out'); } }, {}, '/x/.env'), /Timed out/);
@@ -62,7 +64,9 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
 
   // The same command through a real POSIX shell, when one is available.
   const { spawnSync } = require('child_process');
-  if (spawnSync('sh', ['-c', 'exit 0']).status === 0) {
+  if (spawnSync('sh', ['-c', 'exit 0']).status !== 0) {
+    console.log('compose-apply: real-shell readOptionalFile checks SKIPPED (no sh found)');
+  } else {
     const fs = require('fs');
     const os = require('os');
     const dir = fs.mkdtempSync(require('path').join(os.tmpdir(), 'dockyard-optional-')).replace(/\\/g, '/');
@@ -76,6 +80,9 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
       fs.writeFileSync(`${dir}/.env`, 'T=1\n');
       assert.strictEqual(await readOptionalFile({ exec: shExec }, {}, `${dir}/.env`), 'T=1\n');
       await assert.rejects(readOptionalFile({ exec: shExec }, {}, `${dir}/nope/.env`), /directory is missing or not accessible/);
+      let linked = false;
+      try { fs.symlinkSync(`${dir}/target-missing`, `${dir}/link.env`); linked = true; } catch { console.log('compose-apply: real-shell symlink check SKIPPED (cannot create symlinks here)'); }
+      if (linked) await assert.rejects(readOptionalFile({ exec: shExec }, {}, `${dir}/link.env`), /symlink to a missing file/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -98,7 +105,7 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
     r = fakeRemote({ [STACK]: 'old' }, { failOn: [{ match: ' up -d', message: `Command failed (exit ${exitCode}): `, props: { exitCode } }] });
     await assert.rejects(
       applyComposeChange(r.ssh, { ...base, upSeconds: 300, files: [{ path: STACK, previous: 'old', next: 'new' }] }),
-      (err) => /^Deploy failed: It was stopped on the server after 300s \(timeout\)\./.test(err.message) && /previous files were restored/.test(err.message),
+      (err) => /^Deploy failed: Exit (124|137): probably stopped by the server's 300s timeout\./.test(err.message) && /previous files were restored/.test(err.message),
     );
     assert.strictEqual(r.files[STACK], 'old', `exit ${exitCode}: restored`);
     assert.ok(r.log.includes(`timeout --kill-after=30s 300s ${DC} -f '${STACK}' up -d 'web'`));
@@ -107,7 +114,7 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
   r = fakeRemote({ [STACK]: 'old' }, { failOn: [{ match: 'config -q', message: 'Command failed (exit 124): ', props: { exitCode: 124 } }] });
   await assert.rejects(
     applyComposeChange(r.ssh, { ...base, files: [{ path: STACK, previous: 'old', next: 'new' }] }),
-    (err) => /nothing was deployed: It was stopped on the server after 60s \(timeout\)/.test(err.message),
+    (err) => /nothing was deployed: Exit 124: probably stopped by the server's 60s timeout/.test(err.message),
   );
   assert.strictEqual(r.files[STACK], 'old');
   // No answer at all within the local wait: the outcome of up is unknown, so the files are
