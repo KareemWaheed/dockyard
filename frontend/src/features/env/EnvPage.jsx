@@ -76,7 +76,7 @@ export default function EnvPage() {
             key={stack.path}
             env={env}
             title={stack.name}
-            subtitle={`${stack.containers.length} containers`}
+            subtitle={stack.error ? `Couldn't list this stack: ${stack.error}` : `${stack.containers.length} containers`}
             containers={stack.containers}
             activeName={activeName}
             onOpen={onOpen}

@@ -51,4 +51,13 @@ describe('detected stacks', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
     await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 'id:3', expect.objectContaining({ name: 'cache' })));
   });
+
+  it('shows a stack whose compose ps failed with its error', async () => {
+    api.fetchContainers.mockResolvedValue({
+      stacks: [{ id: 1, index: 0, name: 'Main', path: '/m/dc.yml', auto: false, containers: [], error: 'Command failed (exit 1): no such file' }],
+      standalone: [],
+    });
+    renderApp('/env/stage');
+    expect(await screen.findByText("Couldn't list this stack: Command failed (exit 1): no such file")).toBeInTheDocument();
+  });
 });
