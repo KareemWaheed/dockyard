@@ -12,7 +12,7 @@ process.env.NOTES_PATH = path.join(tmp, 'notes.json');
 
 // Stub SSH before the route module loads it.
 const STACK = '/srv/app/docker-compose.yml';
-const calls = { exec: [], failOn: null, modes: {} };
+const calls = { exec: [], failOn: null, modes: {}, reads: [] };
 const ENV = '/srv/app/.env';
 const original = '# app stack\nservices:\n  web:\n    image: app:1 # pinned\n';
 const files = { [STACK]: original };
@@ -35,7 +35,7 @@ require.cache[require.resolve('../services/ssh')] = {
       if (chmod) { if (calls.chmodFails) throw new Error('Command failed (exit 1): chmod: Operation not permitted'); calls.modes[chmod[1]] = '600'; }
       return '';
     },
-    readFile: async (_c, p) => { if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
+    readFile: async (_c, p) => { calls.reads.push(p); if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
     writeFile: async (_c, p, content) => { files[p] = content; },
   },
 };
@@ -52,6 +52,10 @@ const server = http.createServer(app);
 
 const post = (port, body) =>
   fetch(`http://127.0.0.1:${port}/api/services/dev/0`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+const postTo = (port, ref, body) =>
+  fetch(`http://127.0.0.1:${port}/api/services/dev/${encodeURIComponent(ref)}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
 const svc = { name: 'api', image: 'api:1', ports: ['8080:80'], environment: { TZ: 'UTC' } };
@@ -207,6 +211,30 @@ server.listen(0, async () => {
     assert.strictEqual(files[STACK], beforeSiblings, 'nothing written');
     res = await post(port, { name: 'adm', image: 'reg/adm:1' });
     assert.strictEqual(res.status, 200, 'nothing for .env: siblings are not read');
+
+    // detected rows count too: every file of a multi-file row with a file in this directory is read,
+    // and a detected row for this same file is not read as a sibling
+    files[ADMIN] = 'services:\n  admin:\n    image: reg/admin:1\n';
+    const EXTRA = '/srv/app/docker-compose.extra.yml';
+    const BASE = '/srv/lib/base.yml';
+    db.prepare("INSERT INTO compose_stacks (server_id, name, path, auto, project) VALUES (?, 'multi', ?, 1, 'multi')").run(sid, `${EXTRA},${BASE}`);
+    db.prepare("INSERT INTO compose_stacks (server_id, name, path, auto, project) VALUES (?, 'app-detected', ?, 1, 'app')").run(sid, STACK);
+    files[EXTRA] = 'services:\n  extra:\n    image: r:1\n';
+    files[BASE] = 'services:\n  base:\n    image: r:${TAG_LIB}\n';
+    calls.reads.length = 0;
+    res = await post(port, { name: 'lib', image: 'reg/lib', tag: '1', dryRun: true });
+    const reads = calls.reads;
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /TAG_LIB is already used by service base of \/srv\/lib\/base\.yml/, 'the multi-file row is read whole');
+    assert.deepStrictEqual(reads.filter((p) => p === STACK).length, 1, 'own file read once, not again as a detected sibling');
+    assert.ok(reads.includes(ADMIN) && reads.includes(EXTRA) && reads.includes(BASE));
+
+    // a detected single-file stack, addressed by id: its project goes to the compose commands
+    const autoId = db.prepare("SELECT id FROM compose_stacks WHERE name = 'app-detected'").get().id;
+    calls.exec.length = 0;
+    res = await postTo(port, `id:${autoId}`, { name: 'proj-svc', image: 'reg/x:1' });
+    assert.strictEqual(res.status, 200, await res.text());
+    assert.ok(calls.exec.some((c) => c.includes(`docker compose -p 'app' -f '${STACK}' config -q`)), calls.exec.join('\n'));
 
     // invalid Traefik input is refused before anything is read
     calls.exec.length = 0;
