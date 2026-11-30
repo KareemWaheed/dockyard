@@ -39,12 +39,19 @@ router.get('/:env/containers', async (req, res) => {
     const conn = await connect(env, serverCfg);
     // One `docker ps -a` + one batch inspect for the whole host; containers are grouped into
     // stacks by their compose labels (services/stacks.js), so stacks need not be registered.
-    const ids = (await exec(conn, 'docker ps -a --no-trunc --format "{{.ID}}"')).split('\n').map((s) => s.trim()).filter(Boolean);
-    let containers = [];
-    if (ids.length) {
-      // No fallback: without labels every container would look standalone.
+    const listContainers = async () => {
+      const ids = (await exec(conn, 'docker ps -a --no-trunc --format "{{.ID}}"')).split('\n').map((s) => s.trim()).filter(Boolean);
+      if (!ids.length) return [];
       const inspectMap = parseBatchInspect(await exec(conn, `docker inspect ${ids.map(shellQuote).join(' ')}`));
-      containers = Object.entries(inspectMap).map(([name, info]) => ({ name, ...info }));
+      return Object.entries(inspectMap).map(([name, info]) => ({ name, ...info }));
+    };
+    // `docker inspect` fails when a container went away after `ps` (e.g. during a recreate):
+    // list again once. No fallback after that: without labels every container would look standalone.
+    let containers;
+    try {
+      containers = await listContainers();
+    } catch {
+      containers = await listContainers();
     }
 
     syncDetectedStacks(db, server.id, containers);

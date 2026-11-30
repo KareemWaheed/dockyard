@@ -35,6 +35,7 @@ const INSPECT = {
 };
 
 const calls = [];
+let failInspectOnce = false;
 require.cache[require.resolve('../services/ssh')] = {
   exports: {
     connect: async () => ({}),
@@ -43,6 +44,7 @@ require.cache[require.resolve('../services/ssh')] = {
       calls.push(cmd);
       if (cmd.startsWith('docker ps -a')) return Object.keys(INSPECT).join('\n') + '\n';
       const ins = /^docker inspect ((?:'\w+' ?)+)$/.exec(cmd);
+      if (ins && failInspectOnce) { failInspectOnce = false; throw new Error('Error: No such object: zzz'); }
       if (ins) return JSON.stringify(ins[1].split(' ').map((q) => INSPECT[q.replace(/'/g, '')]));
       const lbl = /^docker inspect --format '\{\{json \.Config\.Labels\}\}' '(.+)'$/.exec(cmd);
       if (lbl) {
@@ -98,6 +100,13 @@ server.listen(0, async () => {
     assert.strictEqual(autoRow.auto, 1, 'detected stack is stored as an auto row');
     assert.strictEqual(byName.app.id, autoRow.id);
     assert.strictEqual(byName.app.index, 2);
+
+    // a container removed between ps and inspect: listed again once
+    failInspectOnce = true;
+    calls.length = 0;
+    const retried = await json('/servers/stage/containers');
+    assert.strictEqual(retried.status, 200, JSON.stringify(retried.body));
+    assert.strictEqual(calls.filter((c) => c.startsWith('docker ps -a')).length, 2);
 
     // ── actions on a detected multi-file stack ──
     calls.length = 0;
