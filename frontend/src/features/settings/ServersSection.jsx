@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
 import { Pencil, Plus, Trash2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -88,17 +87,10 @@ function ServerForm({ form, setForm, editing }) {
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
   const setStack = (i, patch) => setForm((f) => ({ ...f, stacks: f.stacks.map((s, idx) => (idx === i ? { ...s, ...patch } : s)) }));
   const setVi = (i, j, k, v) => setStack(i, { versionInfo: form.stacks[i].versionInfo.map((r, idx) => (idx === j ? { ...r, [k]: v } : r)) });
-  // A detected stack still running would be detected again on the next poll: hide it instead.
-  // Its containers are known from the last dashboard poll (not fetched here); with no poll
-  // data it counts as running.
-  const queryClient = useQueryClient();
+  // A removed detected stack is sent in deletedIds: the server deletes it, or hides it when its
+  // latest poll still saw containers (it would be detected again).
   const removeStack = (i) => {
     const st = form.stacks[i];
-    if (st.auto) {
-      const live = queryClient.getQueryData(qk.containers(form.env_key));
-      const running = !live || live.stacks?.some((s) => s.id === st.id && s.containers?.length);
-      if (running) return setStack(i, { hidden: true });
-    }
     setForm((f) => ({
       ...f,
       stacks: f.stacks.filter((_, idx) => idx !== i),
@@ -182,16 +174,14 @@ function ServerForm({ form, setForm, editing }) {
                   Hide
                 </label>
               )}
-              {!(st.auto && st.hidden) && (
-                <Button type="button" variant="ghost" size="icon" className="size-10 shrink-0" aria-label={`Remove stack ${st.name || i + 1}`} onClick={() => removeStack(i)}>
-                  <Trash2 className="size-4" />
-                </Button>
-              )}
+              <Button type="button" variant="ghost" size="icon" className="size-10 shrink-0" aria-label={`Remove stack ${st.name || i + 1}`} onClick={() => removeStack(i)}>
+                <Trash2 className="size-4" />
+              </Button>
             </div>
             {st.auto && (
               <p className="text-xs text-muted-foreground">
                 <Tag>detected</Tag> found from the containers’ compose labels; the path can’t be changed. Hide it to keep it off the dashboard;
-                removing it only works once its containers are gone (otherwise it is hidden, since it would be detected again).
+                removing it deletes it once its containers are gone; while they run it is hidden instead, since it would be detected again.
               </p>
             )}
             <div className="space-y-2 rounded-md bg-muted/50 p-2">

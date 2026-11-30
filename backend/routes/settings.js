@@ -7,6 +7,7 @@ const { isValidComposeCmd, isValidProjectKey, isValidEnvKey, INVALID_COMPOSE_CMD
 
 const path = require("path").posix;
 const { rowKey } = require("../services/stacks");
+const { rowHasContainers } = require("../services/stack-presence");
 
 const SENSITIVE_FIELDS = ["ssh_password", "ssh_key_content", "ssh_passphrase"];
 
@@ -95,7 +96,9 @@ router.post("/servers", (req, res) => {
 //     `position`. A detected (auto) row keeps its path: it is the file list its containers carry.
 //   - Only rows the client knew about are deleted: a manual row listed in `knownIds` (the ids the
 //     form loaded) and missing from the payload, or any row in `deletedIds`. A row the poll
-//     detected after the form was opened is never deleted by a stale save.
+//     detected after the form was opened is never deleted by a stale save. A detected row in
+//     `deletedIds` that the latest containers poll (services/stack-presence.js) saw with
+//     containers, or with no poll in the last two minutes, is hidden instead.
 //   - Two entries for one path are refused (StackConflict).
 class StackConflict extends Error {}
 function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {}) {
@@ -110,6 +113,7 @@ function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {})
     "INSERT INTO compose_stacks (server_id, name, path, version_info_json, hidden, position, auto) VALUES (?, ?, ?, ?, ?, ?, 0)",
   );
   const remove = db.prepare("DELETE FROM compose_stacks WHERE id = ?");
+  const hide = db.prepare("UPDATE compose_stacks SET hidden = 1 WHERE id = ?");
   const manualKey = (p) => path.normalize(String(p || "").trim());
 
   db.transaction(() => {
@@ -146,7 +150,10 @@ function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {})
     });
     for (const r of existing) {
       if (kept.has(r.id)) continue;
-      if (deleted.has(r.id) || (known.has(r.id) && !r.auto)) remove.run(r.id);
+      if (deleted.has(r.id) && r.auto && rowHasContainers(serverId, r.id) !== false) {
+        // Still has containers (or no recent poll says otherwise): it would be detected again.
+        hide.run(r.id);
+      } else if (deleted.has(r.id) || (known.has(r.id) && !r.auto)) remove.run(r.id);
       else if (keys.has(rowKey(r))) throw new StackConflict(`Two stacks use the same compose file: ${rowKey(r)}`);
     }
   })();
