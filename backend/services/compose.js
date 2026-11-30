@@ -270,7 +270,9 @@ function getServiceImage(composeContent, serviceName) {
 
 function updateImageInCompose(composeContent, serviceName, newTag) {
   // Replace the tag in the image line for the given service
-  // Works for literal image lines: replaces everything after the last colon
+  // Works for literal image lines: replaces everything after the last colon.
+  // No `$` escaping here: the kept prefix may hold intended references (${REGISTRY}/app)
+  // and the route only accepts tags made of [A-Za-z0-9_.-].
   const doc = parseComposeDoc(composeContent);
   const service = getServiceNode(doc, serviceName);
   const node = service.get('image', true);
@@ -288,19 +290,59 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function updateEnvVar(envContent, varName, newValue) {
-  const re = new RegExp(`^(${escapeRegExp(varName)}=).*$`, 'm');
-  if (re.test(envContent)) {
-    // A replacer function (not a "$1..." replacement pattern) so `$$`, `$'`,
-    // `$&`, etc. in newValue are never interpreted as special substitutions.
-    return envContent.replace(re, (_match, prefix) => prefix + newValue);
-  }
-  // Variable not present — append it
-  const trailing = envContent.endsWith('\n') ? '' : '\n';
-  return envContent + trailing + `${varName}=${newValue}\n`;
+// Compose substitutes `$` in a compose file; `$$` stands for a literal `$`. Values typed
+// in Dockyard are literal, so their `$` is doubled before it goes into the compose file.
+function escapeComposeDollars(value) {
+  return String(value).replace(/\$/g, () => '$$');
 }
 
-function addEnvVarToCompose(composeContent, serviceName, key, value) {
+// The lines of a .env that set `name`: `NAME=v`, `export NAME=v`, `NAME = v`.
+// Group 1 is everything up to the value.
+function envAssignmentRe(name) {
+  return new RegExp(`^([ \\t]*(?:export[ \\t]+)?${escapeRegExp(name)}[ \\t]*=[ \\t]*).*$`, 'gm');
+}
+
+// A value as Compose's .env reader (compose v2) takes it literally. Plain values stay
+// unquoted. Anything else (spaces, `#`, `$`, quotes...) is single-quoted, which Compose reads
+// without substitution. A value with a single quote or a backslash cannot be written so that
+// every Compose v2 version reads it back unchanged, so it is refused.
+const ENV_PLAIN_RE = /^[A-Za-z0-9_./:@,+=%-]*$/;
+function envFileValue(varName, value) {
+  if (ENV_PLAIN_RE.test(value)) return value;
+  if (/['\\]/.test(value)) {
+    throw new Error(`The value for ${varName} contains a single quote or a backslash, which the .env file cannot hold reliably; edit ${varName} in the .env file by hand`);
+  }
+  return `'${value}'`;
+}
+
+// Writes `varName` into a .env. Compose uses the last assignment of a name, so that is the
+// line updated; the variable is appended when the file does not set it yet.
+function updateEnvVar(envContent, varName, newValue) {
+  const text = envFileValue(varName, newValue);
+  const matches = [...envContent.matchAll(envAssignmentRe(varName))];
+  if (matches.length) {
+    const last = matches[matches.length - 1];
+    return envContent.slice(0, last.index) + last[1] + text + envContent.slice(last.index + last[0].length);
+  }
+  const trailing = envContent === '' || envContent.endsWith('\n') ? '' : '\n';
+  return `${envContent}${trailing}${varName}=${text}\n`;
+}
+
+// The value a .env gives `name` (the last assignment), without quotes or a trailing
+// ` # comment`; null when the file does not set it.
+function readEnvVar(envContent, name) {
+  const matches = [...String(envContent ?? '').matchAll(envAssignmentRe(name))];
+  if (!matches.length) return null;
+  const last = matches[matches.length - 1];
+  const raw = last[0].slice(last[1].length).trimEnd();
+  const quoted = /^(['"])(.*)\1$/.exec(raw);
+  if (quoted) return quoted[2];
+  return raw.split(/[ \t]#/)[0].trimEnd();
+}
+
+// `value` is literal (typed in Dockyard): its `$` is escaped as `$$` for the compose file.
+function addEnvVarToCompose(composeContent, serviceName, key, literalValue) {
+  const value = escapeComposeDollars(literalValue);
   const doc = parseComposeDoc(composeContent);
   const service = getServiceNode(doc, serviceName);
   const env = getOwnCollection(doc, service, serviceName, 'environment');
@@ -425,9 +467,12 @@ function buildServiceObject(def) {
     restart: def.restart || 'always',
     labels: { 'com.dockyard.managed': 'true' },
   };
+  // image and ports are written as given: a `$` there can only be meant as a variable
+  // reference (e.g. ${REGISTRY}/app:${TAG}), since a literal `$` is not valid in either.
   if (def.ports?.length) svc.ports = def.ports;
+  // Environment values are literal: `$` becomes `$$` so the container gets it unchanged.
   if (def.environment && Object.keys(def.environment).length) {
-    svc.environment = Object.entries(def.environment).map(([k, v]) => `${k}=${v}`);
+    svc.environment = Object.entries(def.environment).map(([k, v]) => `${k}=${escapeComposeDollars(v)}`);
   }
   return svc;
 }
@@ -495,6 +540,7 @@ module.exports = {
   getServiceImage,
   updateImageInCompose,
   updateEnvVar,
+  readEnvVar,
   escapeRegExp,
   addEnvVarToCompose,
   getServiceLabel,

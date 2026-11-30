@@ -1,7 +1,7 @@
 const router = require('express').Router();
 const db = require('../db');
 const { connect, exec, readFile, writeFile } = require('../services/ssh');
-const { detectMode, getServiceImage, extractTagVarName, literalTagColon, updateImageInCompose, updateEnvVar, escapeRegExp, addEnvVarToCompose, setManagedLabelInCompose, validateEnvChanges, applyEnvChanges } = require('../services/compose');
+const { detectMode, getServiceImage, extractTagVarName, literalTagColon, updateImageInCompose, updateEnvVar, readEnvVar, addEnvVarToCompose, setManagedLabelInCompose, validateEnvChanges, applyEnvChanges } = require('../services/compose');
 const { parseVersionInfo } = require('../services/docker');
 const { setNote } = require('../notes');
 const { getNote } = require('../notes');
@@ -223,7 +223,7 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
         const varName = extractTagVarName(imageLine);
         const envPath = path.join(path.dirname(stackPath), '.env');
         const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
-        oldTag = ((envContent ?? '').match(new RegExp(`^${escapeRegExp(varName)}=(.+)$`, 'm')) || [])[1]?.trimEnd() ?? null;
+        oldTag = readEnvVar(envContent, varName);
         file = { path: envPath, previous: envContent, next: updateEnvVar(envContent ?? '', varName, newTag) };
       } else {
         const colonIdx = literalTagColon(imageLine);

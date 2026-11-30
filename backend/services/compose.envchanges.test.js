@@ -39,14 +39,16 @@ const onlyEnv = applyEnvChanges(compose, envFile, 'web', [{ key: 'FROM_FILE', va
 assert.strictEqual(onlyEnv.compose, null, 'compose untouched → null');
 assert.throws(() => applyEnvChanges(compose, envFile, 'missing', [{ key: 'A', value: '1' }]), /not found/);
 
-// I-1: `$`-bearing values must round-trip verbatim through String.prototype.replace's
-// special replacement patterns ($$, $', $&, $`, $1...).
-for (const value of ['x$$y', "x$'z", 'p$&q', 'a$`b', 'v$1w']) {
+// I-1: `$`-bearing values are never run through String.prototype.replace's special
+// replacement patterns ($$, $&, $`, $1...), and are single-quoted so Compose does not
+// substitute them (see compose.dollar.test.js for what Compose reads back).
+for (const value of ['x$$y', 'p$&q', 'a$`b', 'v$1w']) {
   const result = updateEnvVar('FROM_FILE=before\nOTHER=keep\n', 'FROM_FILE', value);
-  assert.strictEqual(result, `FROM_FILE=${value}\nOTHER=keep\n`, `updateEnvVar must not interpret $ specials in ${JSON.stringify(value)}`);
+  assert.strictEqual(result, `FROM_FILE='${value}'\nOTHER=keep\n`, `updateEnvVar must not interpret $ specials in ${JSON.stringify(value)}`);
 }
+assert.throws(() => updateEnvVar('FROM_FILE=before\n', 'FROM_FILE', "x$'z"), /FROM_FILE contains a single quote or a backslash/);
 const dollarOut = applyEnvChanges(compose, envFile, 'web', [{ key: 'FROM_FILE', value: 'x$$y' }]);
-assert.strictEqual(dollarOut.env, 'FROM_FILE=x$$y\nOTHER=keep\n');
+assert.strictEqual(dollarOut.env, "FROM_FILE='x$$y'\nOTHER=keep\n");
 
 // KEY=${OTHER}: the referenced variable is the one written to .env (list and map forms).
 const listStyle = [
