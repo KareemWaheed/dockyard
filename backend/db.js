@@ -245,6 +245,18 @@ try {
 try {
   db.exec("ALTER TABLE compose_stacks ADD COLUMN version_info_json TEXT DEFAULT '{}'");
 } catch {}
+// Stacks are detected from container labels (services/stacks.js). `auto` marks a row the
+// containers poll inserted for a detected compose file; `hidden` keeps a stack (and its
+// containers) off the dashboard; `position` is the display order saved from Settings.
+try {
+  db.exec("ALTER TABLE compose_stacks ADD COLUMN auto INTEGER NOT NULL DEFAULT 0");
+} catch {}
+try {
+  db.exec("ALTER TABLE compose_stacks ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0");
+} catch {}
+try {
+  db.exec("ALTER TABLE compose_stacks ADD COLUMN position INTEGER");
+} catch {}
 
 // Ensure projects have params arrays (migration for pre-params configs)
 try {
