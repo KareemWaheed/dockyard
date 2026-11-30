@@ -164,7 +164,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
         if (content !== null) siblings.push({ path: file, content });
       }
       if (def.traefik) await refuseRouterOnHost(conn, def.name);
-      return { composeContent, envContent, snapshot: snapshotOf(composeContent, envContent, siblings, envBlocked), ...planAddService(composeContent, envContent, def, { composeDir, siblings, envBlocked }) };
+      return { composeContent, envContent, siblings, snapshot: snapshotOf(composeContent, envContent, siblings, envBlocked), ...planAddService(composeContent, envContent, def, { composeDir, siblings, envBlocked }) };
     };
     // An existing .env that gets a secret is made private (600) first; a new one is created 600.
     const tightens = (p) => p.env !== null && p.envContent !== null && p.envLines.some((l) => l.secret && !l.reused);
@@ -186,6 +186,14 @@ router.post('/:env/:stackIdx', async (req, res) => {
       const envNow = usesEnv ? await readOptionalFile({ exec, readFile }, conn, envPath) : null;
       if (composeNow !== p.composeContent || (usesEnv && envNow !== p.envContent)) {
         throw new Error("The stack's files changed while Add Service was running; nothing was written. Try again");
+      }
+      // The compose files sharing the .env fed the variable and router checks: they must not have
+      // changed either (one edited meanwhile could start using a name this request writes).
+      for (const s of p.siblings || []) {
+        const now = await readOptionalFile({ exec, readFile }, conn, s.path);
+        if (now !== s.content) {
+          throw new Error(`${s.path}, which shares this stack's .env, changed while Add Service was running; nothing was written. Try again`);
+        }
       }
       // Only now, with the write about to happen, is a readable .env made private.
       const changedMode = tightens(p) ? await privateEnvMode(conn, envPath, true) : null;
