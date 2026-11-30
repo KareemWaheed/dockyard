@@ -352,7 +352,7 @@ Fill out the form (name, image repository, tag, restart, ports, environment rows
 cat "/path/to/docker-compose.yml"
 #    Only when the tag or a secret may go into .env:
 #    - detected stack: check that its containers run from the compose file's directory
-docker ps -a --filter "label=com.docker.compose.project=<project>" --format '{{index .Labels "com.docker.compose.project.working_dir"}}'
+docker ps -a --filter "label=com.docker.compose.project=<project>" --format '{{.Label "com.docker.compose.project.working_dir"}}'
 #    - read the .env as for Update Env (missing is fine: it is created in step 4; a symlink
 #      to a missing file refuses the action)
 cat "/path/to/.env"

@@ -302,6 +302,8 @@ server.listen(0, async () => {
     for (const [i, [dirs, why]] of [
       [[], /no container of project app reports its working directory, so Dockyard cannot confirm which \.env it reads/],
       [['/srv/app', '/opt/elsewhere'], /project app runs from \/opt\/elsewhere, not from \/srv\/app where its compose file is/],
+      // docker printing a template error with exit 0 is not a directory
+      [['failed to execute template: cannot index slice/array with type string'], /docker did not report the working directory of project app \(failed to execute template/],
     ].entries()) {
       calls.workdirs.app = dirs;
       const inlineSvc = { name: `wd${i}`, image: 'reg/wd', tag: '1', environment: [{ key: 'TZ', value: 'UTC', secret: false }] };
@@ -383,7 +385,14 @@ server.listen(0, async () => {
     res = await post(port, { ...routed, name: 'hostclash', dryRun: true });
     assert.strictEqual(res.status, 500);
     assert.match((await res.json()).error, /Traefik router hostclash is already used by container other-stack-api on this server/);
+    // the leftover of an earlier failed start (same name as the new service) gets a clear hint
+    calls.hostLabels = 'hostclash\ttraefik.http.routers.hostclash.rule=Host(`a.b`)\n';
+    res = await post(port, { ...routed, name: 'hostclash', dryRun: true });
+    assert.match((await res.json()).error, /probably left by an earlier attempt.*docker rm hostclash/);
     calls.hostLabels = '';
+
+    // the working-dir lookup reads one label with `.Label` (`index .Labels` fails in docker ps)
+    assert.ok(!calls.exec.some((c) => c.includes('index .Labels')), 'no index .Labels template');
 
     console.log('add-service route tests passed');
   } catch (err) {

@@ -46,8 +46,13 @@ async function detectedEnvProblem(conn, stack, composeDir) {
   const unconfirmed = (why) => `${why}, so Dockyard cannot confirm which .env it reads`;
   if (!stack.project) return unconfirmed('this detected stack has no known compose project');
   const label = 'com.docker.compose.project.working_dir';
-  const out = await exec(conn, `docker ps -a --filter ${shellQuote(`label=com.docker.compose.project=${stack.project}`)} --format ${shellQuote(`{{index .Labels "${label}"}}`)}`);
-  const dirs = [...new Set(out.split('\n').map((s) => s.trim()).filter(Boolean).map((d) => path.normalize(d).replace(/(.)\/+$/, '$1')))];
+  // In `docker ps --format`, .Labels is one comma-joined string: `index .Labels` fails there
+  // ("cannot index slice/array with type string"); `.Label "<key>"` reads one label.
+  const out = await exec(conn, `docker ps -a --filter ${shellQuote(`label=com.docker.compose.project=${stack.project}`)} --format ${shellQuote(`{{.Label "${label}"}}`)}`);
+  const lines = out.split('\n').map((s) => s.trim()).filter(Boolean);
+  // Anything that is not an absolute path (e.g. a template error printed with exit 0) is not a directory.
+  if (lines.some((l) => !l.startsWith('/'))) return unconfirmed(`docker did not report the working directory of project ${stack.project} (${lines.find((l) => !l.startsWith('/')).slice(0, 120)})`);
+  const dirs = [...new Set(lines.map((d) => path.normalize(d).replace(/(.)\/+$/, '$1')))];
   if (!dirs.length) return unconfirmed(`no container of project ${stack.project} reports its working directory`);
   const other = dirs.find((d) => d !== composeDir);
   if (other) return unconfirmed(`project ${stack.project} runs from ${other}, not from ${composeDir} where its compose file is`);
@@ -63,7 +68,12 @@ async function refuseRouterOnHost(conn, router) {
     const [container, labels = ''] = line.split('\t');
     if (!container) continue;
     if (labels.split(',').some((l) => prefixes.some((p) => l.trim().startsWith(p)))) {
-      throw new Error(`Traefik router ${router} is already used by container ${container} on this server; choose another service name`);
+      // A container named like the new service is usually left over from a failed `up` of an
+      // earlier attempt (files are rolled back, containers are not).
+      const leftover = container === router
+        ? ` A container named ${router} already exists, probably left by an earlier attempt whose start failed; remove it (docker rm ${router}) and try again.`
+        : ' Choose another service name.';
+      throw new Error(`Traefik router ${router} is already used by container ${container} on this server.${leftover}`);
     }
   }
 }
