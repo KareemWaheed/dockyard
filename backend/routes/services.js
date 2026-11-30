@@ -42,7 +42,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
     const conn = await connect(env, serverCfg);
     const composeContent = await readFile(conn, stack.path);
     const updated = appendService(composeContent, { name, image, ports, environment, restart });
-    await applyComposeChange({ conn, exec, writeFile }, {
+    await applyComposeChange({ conn, exec, readFile, writeFile }, {
       dc, stackPath: stack.path,
       files: [{ path: stack.path, previous: composeContent, next: updated }],
       upArgs: shellQuote(name),

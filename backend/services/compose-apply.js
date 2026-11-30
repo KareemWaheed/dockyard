@@ -15,33 +15,46 @@ async function readOptionalFile(readFile, conn, remotePath) {
 // Writes `files`, checks the stack with `<dc> config -q`, then runs `<dc> up -d <upArgs>`.
 // If a write, the check or `up` fails, every written file gets its previous
 // content back (or is removed when it did not exist) and the error is thrown.
+// A file whose content is no longer what this call wrote (another action changed it
+// meanwhile) is left as is, so a stale snapshot never erases a later edit.
 // files: [{ path, previous, next }], previous === null means "did not exist".
-async function applyComposeChange({ conn, exec, writeFile }, { dc, stackPath, files, upArgs }) {
+async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, files, upArgs }) {
   const compose = `${dc} -f ${shellQuote(stackPath)}`;
-  const written = [];
+  const written = []; // { file, done }: done is false while (or if) the write itself fails
 
   const restore = async () => {
     const failures = [];
-    for (const f of [...written].reverse()) {
+    const skipped = [];
+    for (const { file: f, done } of [...written].reverse()) {
       try {
+        // A failed write leaves unknown content (maybe truncated): always undo it.
+        if (done && (await readOptionalFile(readFile, conn, f.path)) !== f.next) {
+          skipped.push(`${f.path} changed since this action wrote it; left as is`);
+          continue;
+        }
         if (f.previous === null) await exec(conn, `rm -f ${shellQuote(f.path)}`);
         else await writeFile(conn, f.path, f.previous);
       } catch (err) {
         failures.push(`${f.path}: ${err.message}`);
       }
     }
-    return failures.length
-      ? `Restoring the previous files also failed: ${failures.join('; ')}`
-      : 'The previous files were restored.';
+    const notes = [];
+    if (failures.length) notes.push(`Restoring the previous files also failed: ${failures.join('; ')}.`);
+    if (skipped.length) notes.push(`${skipped.join('. ')}.`);
+    if (!notes.length) notes.push('The previous files were restored.');
+    else if (failures.length + skipped.length < written.length) notes.push('The other files were restored.');
+    return notes.join(' ');
   };
 
   try {
     for (const f of files) {
-      written.push(f); // before the write: a failed write may already have truncated the file
+      const entry = { file: f, done: false };
+      written.push(entry); // before the write: a failed write may already have truncated the file
       await writeFile(conn, f.path, f.next);
+      entry.done = true;
     }
   } catch (err) {
-    throw new Error(`Writing ${written[written.length - 1].path} failed: ${err.message} ${await restore()}`);
+    throw new Error(`Writing ${written[written.length - 1].file.path} failed: ${err.message} ${await restore()}`);
   }
 
   try {

@@ -180,7 +180,7 @@ router.post('/:env/:containerName/toggle-managed', async (req, res) => {
 
     const composeContent = await readFile(conn, stackPath);
     const updatedCompose = setManagedLabelInCompose(composeContent, serviceName, !!enabled);
-    await applyComposeChange({ conn, exec, writeFile }, {
+    await applyComposeChange({ conn, exec, readFile, writeFile }, {
       dc, stackPath,
       files: [{ path: stackPath, previous: composeContent, next: updatedCompose }],
       upArgs: shellQuote(serviceName),
@@ -227,7 +227,7 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
       oldTag = colonIdx !== -1 ? imageLine.slice(colonIdx + 1) : null;
       file = { path: stackPath, previous: composeContent, next: updateImageInCompose(composeContent, serviceName, newTag) };
     }
-    await applyComposeChange({ conn, exec, writeFile }, {
+    await applyComposeChange({ conn, exec, readFile, writeFile }, {
       dc, stackPath, files: [file],
       upArgs: `--pull always --force-recreate ${shellQuote(serviceName)}`,
     });
@@ -267,7 +267,7 @@ router.post('/:env/:containerName/update-env', async (req, res) => {
     const files = [];
     if (out.env !== null) files.push({ path: envPath, previous: envContent, next: out.env });
     if (out.compose !== null) files.push({ path: stackPath, previous: composeContent, next: out.compose });
-    await applyComposeChange({ conn, exec, writeFile }, { dc, stackPath, files, upArgs: shellQuote(serviceName) });
+    await applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, files, upArgs: shellQuote(serviceName) });
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'update-env', success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'update-env', durationMs: Date.now() - startTime, success: true }).catch(() => {});
     res.json({ ok: true });

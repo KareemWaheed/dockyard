@@ -2,26 +2,34 @@ const assert = require('assert');
 const { readOptionalFile, applyComposeChange } = require('./compose-apply');
 
 // In-memory stand-in for the SSH layer: `files` is the remote disk.
-function fakeRemote(initial, { failOn = [], failWrite = null, failRestore = false } = {}) {
+// failWrite: the first write to that path fails (after truncating it).
+// onCheck(files): runs when `config -q` is executed, before any failOn check.
+function fakeRemote(initial, { failOn = [], failWrite = null, failRestore = false, onCheck = null } = {}) {
   const files = { ...initial };
   const log = [];
   let writes = 0;
+  let writeFailed = false;
   const exec = async (_conn, cmd) => {
     log.push(cmd);
     const rm = /^rm -f '(.+)'$/.exec(cmd);
     if (rm) { delete files[rm[1]]; return ''; }
+    if (onCheck && cmd.includes('config -q')) onCheck(files);
     const hit = failOn.find((s) => cmd.includes(s));
     if (hit) throw new Error(`Command failed (exit 1): ${hit} error`);
     return '';
   };
+  const readFile = async (_conn, p) => {
+    if (p in files) return files[p];
+    throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`);
+  };
   const writeFile = async (_conn, p, content) => {
     writes += 1;
     log.push(`write ${p}`);
-    if (failWrite === p && writes === 1) { files[p] = ''; throw new Error('disk full'); }
+    if (failWrite === p && !writeFailed) { writeFailed = true; files[p] = ''; throw new Error('disk full'); }
     if (failRestore && writes > 1) throw new Error('connection lost');
     files[p] = content;
   };
-  return { files, log, ssh: { conn: {}, exec, writeFile } };
+  return { files, log, ssh: { conn: {}, exec, readFile, writeFile } };
 }
 
 const DC = 'docker compose';
@@ -76,6 +84,47 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
   );
   assert.strictEqual(r.files[STACK], 'old');
   assert.ok(!r.log.some((c) => c.includes('config -q')), 'no check or up after a failed write');
+
+  // a new .env (previous === null) and up fails: the .env is removed
+  r = fakeRemote({ [STACK]: 'old' }, { failOn: [' up -d'] });
+  await assert.rejects(
+    applyComposeChange(r.ssh, { ...base, files: [{ path: ENV, previous: null, next: 'A=1\n' }] }),
+    /Deploy failed/,
+  );
+  assert.deepStrictEqual(r.files, { [STACK]: 'old' }, 'created .env removed');
+
+  // two files, the second write fails: both are restored, nothing is checked or deployed
+  r = fakeRemote({ [STACK]: 'old', [ENV]: 'T=1\n' }, { failWrite: STACK });
+  await assert.rejects(
+    applyComposeChange(r.ssh, { ...base, files: [
+      { path: ENV, previous: 'T=1\n', next: 'T=2\n' },
+      { path: STACK, previous: 'old', next: 'new' },
+    ] }),
+    (err) => err.message.includes(`Writing ${STACK} failed: disk full`) && /restored/.test(err.message),
+  );
+  assert.deepStrictEqual(r.files, { [STACK]: 'old', [ENV]: 'T=1\n' }, 'first file restored too');
+  assert.ok(!r.log.some((c) => c.includes('config -q')), 'no check after a failed write');
+
+  // a file changed by someone else after this call wrote it is left alone; the rest is restored
+  r = fakeRemote({ [STACK]: 'old', [ENV]: 'T=1\n' }, { failOn: ['config -q'], onCheck: (files) => { files[ENV] = 'T=9\n'; } });
+  await assert.rejects(
+    applyComposeChange(r.ssh, { ...base, files: [
+      { path: ENV, previous: 'T=1\n', next: 'T=2\n' },
+      { path: STACK, previous: 'old', next: 'new' },
+    ] }),
+    (err) => err.message.includes(`${ENV} changed since this action wrote it; left as is`)
+      && /other files were restored/.test(err.message)
+      && !/The previous files were restored/.test(err.message),
+  );
+  assert.deepStrictEqual(r.files, { [STACK]: 'old', [ENV]: 'T=9\n' }, 'later edit kept, own edit undone');
+
+  // a .env this call created and someone else then rewrote is not removed
+  r = fakeRemote({ [STACK]: 'old' }, { failOn: [' up -d'], onCheck: (files) => { files[ENV] = 'B=2\n'; } });
+  await assert.rejects(
+    applyComposeChange(r.ssh, { ...base, files: [{ path: ENV, previous: null, next: 'A=1\n' }] }),
+    /changed since this action wrote it; left as is/,
+  );
+  assert.strictEqual(r.files[ENV], 'B=2\n');
 
   console.log('compose-apply tests passed');
 })().catch((err) => { console.error(err); process.exit(1); });
