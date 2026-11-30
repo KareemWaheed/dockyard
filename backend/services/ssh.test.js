@@ -120,5 +120,27 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
   // The default is generous (15 minutes).
   assert.strictEqual(require('./ssh').DEFAULT_EXEC_TIMEOUT_MS, 15 * 60 * 1000);
 
+  // writeFile sends the content on stdin; the command line (visible in ps) never carries it.
+  {
+    const { writeFile } = require('./ssh');
+    const seen = [];
+    const writer = (code = 0) => ({
+      exec(command, cb) {
+        const stream = new EventEmitter();
+        stream.stderr = new EventEmitter();
+        stream.end = (input) => {
+          seen.push({ command, input: Buffer.from(input).toString('utf8') });
+          setImmediate(() => { if (code) stream.stderr.emit('data', Buffer.from('cat: /x: Permission denied')); stream.emit('close', code); });
+        };
+        cb(null, stream);
+      },
+    });
+    const secret = "DB_PASSWORD='p$ss #1 ✓'\n";
+    await writeFile(writer(), "/srv/app/it's/.env", secret);
+    assert.deepStrictEqual(seen, [{ command: "cat > '/srv/app/it'\\''s/.env'", input: secret }]);
+    assert.ok(!seen[0].command.includes('p$ss') && !seen[0].command.includes(Buffer.from(secret).toString('base64')), 'content not in argv');
+    await assert.rejects(writeFile(writer(1), '/x', 'y'), (err) => err.exitCode === 1 && /Permission denied/.test(err.message));
+  }
+
   console.log('ssh exec tests passed');
 })().catch((err) => { console.error(err); process.exit(1); });

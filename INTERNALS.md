@@ -203,8 +203,8 @@ Clicking the image tag badge opens a modal where you enter a new tag. On save:
 cat "/path/to/docker-compose.yml"
 
 # 2. Backend rewrites the image line: myrepo/backend:prod-14
-#    Written via base64 to safely handle special characters
-echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
+#    The content goes over stdin, never on the command line
+cat > "/path/to/docker-compose.yml"     # content sent on stdin
 
 # 3. Pull new image + recreate the container
 docker compose -f "/path/to/docker-compose.yml" up -d --pull always --force-recreate "service-name"
@@ -218,7 +218,7 @@ cat "/path/to/docker-compose.yml"
 cat "/path/to/.env"
 
 # 2. Backend rewrites only the variable in .env: BACKEND_TAG=prod-14
-echo '<base64_encoded_content>' | base64 -d > "/path/to/.env"
+cat > "/path/to/.env"     # content sent on stdin
 
 # 3. Pull new image + recreate
 docker compose -f "/path/to/docker-compose.yml" up -d --pull always --force-recreate "service-name"
@@ -241,7 +241,7 @@ cat "/path/to/docker-compose.yml"
 # Backend edits KEY=VALUE in place (or appends it); comments and anchors in the file are kept.
 # A bare `- KEY` entry (or map `KEY:` with no value) is filled by Compose from .env, so it is handled as Case B: KEY is written to .env.
 # The value is literal: every `$` is written as `$$`, so the container gets exactly what was typed.
-echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
+cat > "/path/to/docker-compose.yml"     # content sent on stdin
 docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 ```
 
@@ -253,7 +253,7 @@ cat "/path/to/.env"
 # Plain values ([A-Za-z0-9_./:@,+=%-] only) are written as is; anything else is single-quoted (OTHER='p$ss #1'),
 # which Compose reads literally. If the file sets OTHER more than once, the last line (the one Compose uses) is updated;
 # `export OTHER=...` and `OTHER = ...` lines are recognised.
-echo '<base64_encoded_content>' | base64 -d > "/path/to/.env"
+cat > "/path/to/.env"     # content sent on stdin
 docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 ```
 
@@ -265,7 +265,7 @@ docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 - A `.env` variable whose current quoted value continues on the next lines: "VAR spans several lines in .env; edit it by hand".
 - A rewrite that, read back, would change anything other than the edited entry (for example a YAML 1.1 number like `mode: 0440` changing meaning): "Rewriting the compose file would change other settings too; nothing was written."
 
-> Files are always written via `base64 -d` pipe to avoid shell quoting issues with special characters.
+> Files are always written with `cat > "<path>"` and the content sent on the command's stdin, so it never appears on a command line (where any user of the server could read it with `ps`).
 
 > **One action per stack at a time:** Update Tag, Update Env, the Managed toggle and Add Service hold an in-process lock per environment and stack directory (the compose file and its `.env`) from the first read to the end of `up` and any rollback. A second action on the same stack waits for the first to finish instead of working from a stale read. The lock only covers this Dockyard process; edits made by hand on the server meanwhile are not serialised. SSH commands are abandoned after 15 minutes by default ("Command timed out after 900s and was abandoned; check the server"); the check and `up` have their own waits (see the time limits below: 120s and 960s by default). The connection sends keepalives, so a hung `up --pull` cannot hold the lock forever.
 
@@ -369,9 +369,9 @@ cat "/path/to/docker-compose.yml"
 # 4. Write the compose file with the new service, then the .env with the new lines.
 #    Right before the .env write it is (re)set to 600: always when it is new, and when a
 #    secret goes into an existing one (step 2 may be stale by then).
-echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
+cat > "/path/to/docker-compose.yml"     # content sent on stdin
 touch "/path/to/.env" && chmod 600 "/path/to/.env"
-echo '<base64_encoded_content>' | base64 -d > "/path/to/.env"
+cat > "/path/to/.env"     # content sent on stdin
 
 # 5. Check the whole stack before starting anything (a detected stack gets -p <project>)
 docker compose [-p <project>] -f "/path/to/docker-compose.yml" config -q
@@ -532,13 +532,13 @@ cat "/path/to/docker-compose.yml"
 
 ### Writing a file (all modifications)
 
-Every write uses the same pattern: base64-encode the new content locally, pipe it through `echo | base64 -d` into the target file:
+Every write uses the same pattern: one command that copies its stdin into the file, with the new content sent over the SSH channel's stdin (which is then closed):
 
 ```bash
-echo '<base64_of_new_content>' | base64 -d > "/path/to/file"
+cat > "/path/to/file"        # stdin: the new content, byte for byte
 ```
 
-**Why base64?** Writing arbitrary YAML/env content directly through a shell command would break on quotes, dollar signs, newlines, and backslashes. Base64 is always safe ASCII — no escaping needed.
+**Why stdin?** The content is never part of a shell command, so quotes, dollar signs, newlines and backslashes need no escaping, and it never appears on a command line: command lines are visible to every user of the server (`ps`, `/proc/<pid>/cmdline`), and a `.env` holds secrets. The path is shell-quoted; a non-zero exit (e.g. permission denied) fails the write as before.
 
 ---
 
@@ -567,7 +567,7 @@ When the image or an environment entry references `${VAR}` / `$VAR`, the value l
 1. Read it with one command: `cat` when it exists; when it does not and its directory exists and can be entered, it is created; any other case is an error
 2. Find the lines that set the variable (`VAR=`, `export VAR=`, `VAR = `); the last one is the one Compose uses and the one rewritten. If there is none, `VAR=value` is appended
 3. Write the value literally: plain values (`[A-Za-z0-9_./:@,+=%-]`) as is, anything else single-quoted (`VAR='p$ss #1'`); values with a single quote or a backslash are refused
-4. All other lines, comments and blank lines stay as they were; write back via `base64 -d`
+4. All other lines, comments and blank lines stay as they were; write back via `cat >` with the content on stdin
 
 Example `.env` — before:
 ```
@@ -613,11 +613,11 @@ Then `config -q` and `docker compose up -d "new-service"` (see **Validate and ro
 
 | Operation | File(s) touched | How content is modified | Written via |
 |---|---|---|---|
-| Update tag (hardcoded) | `docker-compose.yml` | the tag in the image scalar is replaced in place | `echo base64 \| base64 -d >` |
-| Update tag (env var) | `.env` | last `VAR=` line rewritten (or appended) | `echo base64 \| base64 -d >` |
-| Update env var (inline) | `docker-compose.yml` | entry replaced in place, or added (`$` → `$$`) | `echo base64 \| base64 -d >` |
-| Update env var (env-file) | `.env` | last `VAR=` line rewritten (or appended), quoted when needed | `echo base64 \| base64 -d >` |
-| Add new service | `docker-compose.yml` (+ `.env`) | service added under `services`; tag and secret values appended to `.env` (never overwritten) | `echo base64 \| base64 -d >` |
+| Update tag (hardcoded) | `docker-compose.yml` | the tag in the image scalar is replaced in place | `cat >` (content on stdin) |
+| Update tag (env var) | `.env` | last `VAR=` line rewritten (or appended) | `cat >` (content on stdin) |
+| Update env var (inline) | `docker-compose.yml` | entry replaced in place, or added (`$` → `$$`) | `cat >` (content on stdin) |
+| Update env var (env-file) | `.env` | last `VAR=` line rewritten (or appended), quoted when needed | `cat >` (content on stdin) |
+| Add new service | `docker-compose.yml` (+ `.env`) | service added under `services`; tag and secret values appended to `.env` (never overwritten) | `cat >` (content on stdin) |
 
 **Nothing uses `sed`, `awk`, `grep -i`, or in-place regex on the YAML.** `.env` lines are matched by variable name only.
 

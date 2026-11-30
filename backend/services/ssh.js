@@ -91,7 +91,8 @@ async function exec(conn, command, options) {
   }
 }
 
-function runExec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
+// `input` (a Buffer or string) is written to the command's stdin, which is then closed.
+function runExec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS, input } = {}) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let stream = null;
@@ -130,6 +131,7 @@ function runExec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
         }
         return finish(resolve, stdout);
       });
+      if (input !== undefined) channel.end(input);
       return undefined;
     });
   });
@@ -139,10 +141,10 @@ async function readFile(conn, remotePath) {
   return exec(conn, `cat ${shellQuote(remotePath)}`);
 }
 
+// The content goes over the channel's stdin, never into the command line: a command line is
+// visible to every user of the server (ps, /proc/<pid>/cmdline), and files can hold secrets.
 async function writeFile(conn, remotePath, content) {
-  // Write via base64 to avoid any shell quoting issues with special characters
-  const b64 = Buffer.from(content).toString('base64');
-  await exec(conn, `echo '${b64}' | base64 -d > ${shellQuote(remotePath)}`);
+  await exec(conn, `cat > ${shellQuote(remotePath)}`, { input: Buffer.from(content) });
 }
 
 function disconnect(env) {
