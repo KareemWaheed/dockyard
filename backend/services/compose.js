@@ -521,7 +521,8 @@ function appendService(composeContent, serviceDef) {
   // `services:` with no value parses as a null Scalar: same as a missing key.
   if (services == null || (YAML.isScalar(services) && services.value == null)) doc.set('services', doc.createNode({ [serviceDef.name]: node }));
   else if (YAML.isMap(services)) {
-    if (services.has(serviceDef.name)) throw new Error(`Service ${serviceDef.name} already exists in this stack`);
+    // Also a service the `services` map gets through a `<<` merge.
+    if (services.has(serviceDef.name) || inheritsKey(doc, services, serviceDef.name)) throw new Error(`Service ${serviceDef.name} already exists in this stack`);
     services.set(serviceDef.name, node);
   }
   else throw new Error('services in the compose file is not a map');

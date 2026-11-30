@@ -41,6 +41,9 @@ assert.deepStrictEqual(inheritedRef, { compose: null, env: 'PW=2\n' });
 const existing = 'services:\n  a:\n    image: x:1\n    volumes: [d:/d]\n';
 assert.throws(() => appendService(existing, { name: 'a', image: 'y:2' }), /Service a already exists in this stack/);
 assert.ok(read11(appendService(existing, { name: 'b', image: 'y:2' })).services.a.volumes, 'other services kept');
+const mergedServices = 'x-svcs: &s\n  a:\n    image: x:1\nservices:\n  <<: *s\n  b:\n    image: y:1\n';
+assert.throws(() => appendService(mergedServices, { name: 'a', image: 'z:1' }), /Service a already exists in this stack/, 'inherited through <<');
+assert.ok(read11(appendService(mergedServices, { name: 'c', image: 'z:1' })).services.c, 'a new name still works next to <<');
 
 // --- `- A` (no `=`) is the entry for A: an inline edit replaces it with A=v, not a duplicate.
 const bareEntry = 'services:\n  a:\n    environment:\n      - A\n      - B=1\n';
