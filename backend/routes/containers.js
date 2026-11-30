@@ -14,7 +14,7 @@ const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const { readOptionalFile, applyComposeChange } = require('../services/compose-apply');
 const { rejectDisabledEnv } = require('../services/server-enabled');
 const { withStackLock, stackLockKey } = require('../services/stack-lock');
-const { composeFileFlags, isMultiFile, stackFiles, resolveVersionInfo, parseVersionInfoJson, LABELS } = require('../services/stacks');
+const { composeArgs, isMultiFile, rowFiles, resolveVersionInfo, parseVersionInfoJson, containerInStack, LABELS } = require('../services/stacks');
 
 router.param('env', rejectDisabledEnv);
 
@@ -56,13 +56,14 @@ router.post('/:env/:containerName/:action', (req, res, next) => {
   if (!server) return res.status(404).json({ error: `Unknown environment: ${req.params.env}` });
   const { stackPath, serviceName } = req.body || {};
   if (!isValidName(serviceName)) return res.status(400).json({ error: 'Invalid service name' });
-  const stack = db.prepare('SELECT id FROM compose_stacks WHERE server_id = ? AND path = ?').get(server.id, stackPath);
+  const stack = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? AND path = ? ORDER BY id').get(server.id, stackPath);
   if (!stack) return res.status(400).json({ error: 'Unknown stack path for this environment' });
   // A stack started from several compose files (detected from its labels) only gets the
   // lifecycle actions, which pass every file; an edit would have to pick one file to change.
-  if (FILE_EDIT_ACTIONS.includes(req.params.action) && isMultiFile(stackPath)) {
-    return res.status(400).json({ error: `This stack uses several compose files (${stackFiles(stackPath).join(', ')}); Dockyard only edits single-file stacks. Edit it by hand.` });
+  if (FILE_EDIT_ACTIONS.includes(req.params.action) && isMultiFile(stack)) {
+    return res.status(400).json({ error: `This stack uses several compose files (${rowFiles(stack).join(', ')}); Dockyard only edits single-file stacks. Edit it by hand.` });
   }
+  res.locals.stack = stack; // the row: its files and project select the stack in every command
   next();
 });
 
@@ -78,7 +79,7 @@ router.post('/:env/:containerName/restart', async (req, res) => {
   const noteSnapshot = getNote(env, containerName);
   try {
     const conn = await connect(env, serverCfg);
-    await exec(conn, `${dc} ${composeFileFlags(stackPath)} restart ${shellQuote(serviceName)}`);
+    await exec(conn, `${dc} ${composeArgs(res.locals.stack)} restart ${shellQuote(serviceName)}`);
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'restart', success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'restart', durationMs: Date.now() - startTime, success: true }).catch(() => {});
     res.json({ ok: true });
@@ -101,7 +102,7 @@ router.post('/:env/:containerName/stop', async (req, res) => {
   const noteSnapshot = getNote(env, containerName);
   try {
     const conn = await connect(env, serverCfg);
-    await exec(conn, `${dc} ${composeFileFlags(stackPath)} stop ${shellQuote(serviceName)}`);
+    await exec(conn, `${dc} ${composeArgs(res.locals.stack)} stop ${shellQuote(serviceName)}`);
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'stop', success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'stop', durationMs: Date.now() - startTime, success: true }).catch(() => {});
     res.json({ ok: true });
@@ -125,7 +126,7 @@ router.post('/:env/:containerName/up', async (req, res) => {
   try {
     const conn = await connect(env, serverCfg);
     const flag = forceRecreate ? '--force-recreate' : '';
-    await exec(conn, `${dc} ${composeFileFlags(stackPath)} up -d ${flag} ${shellQuote(serviceName)}`);
+    await exec(conn, `${dc} ${composeArgs(res.locals.stack)} up -d ${flag} ${shellQuote(serviceName)}`);
     const upAction = forceRecreate ? 'force-recreate' : 'up';
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: upAction, success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: upAction, durationMs: Date.now() - startTime, success: true }).catch(() => {});
@@ -150,8 +151,8 @@ router.post('/:env/:containerName/pull-recreate', async (req, res) => {
   const noteSnapshot = getNote(env, containerName);
   try {
     const conn = await connect(env, serverCfg);
-    await exec(conn, `${dc} ${composeFileFlags(stackPath)} pull ${shellQuote(serviceName)}`);
-    await exec(conn, `${dc} ${composeFileFlags(stackPath)} up -d --force-recreate ${shellQuote(serviceName)}`);
+    await exec(conn, `${dc} ${composeArgs(res.locals.stack)} pull ${shellQuote(serviceName)}`);
+    await exec(conn, `${dc} ${composeArgs(res.locals.stack)} up -d --force-recreate ${shellQuote(serviceName)}`);
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'pull-recreate', success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'pull-recreate', durationMs: Date.now() - startTime, success: true }).catch(() => {});
     res.json({ ok: true });
@@ -191,7 +192,7 @@ router.post('/:env/:containerName/toggle-managed', async (req, res) => {
       const composeContent = await readFile(conn, stackPath);
       const updatedCompose = setManagedLabelInCompose(composeContent, serviceName, !!enabled);
       await applyComposeChange({ conn, exec, readFile, writeFile }, {
-        dc, stackPath,
+        dc, stackPath, project: res.locals.stack.project,
         files: [{ path: stackPath, previous: composeContent, next: updatedCompose }],
         upArgs: shellQuote(serviceName),
       });
@@ -240,7 +241,7 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
         file = { path: stackPath, previous: composeContent, next: updateImageInCompose(composeContent, serviceName, newTag) };
       }
       await applyComposeChange({ conn, exec, readFile, writeFile }, {
-        dc, stackPath, files: [file],
+        dc, stackPath, project: res.locals.stack.project, files: [file],
         upArgs: `--pull always --force-recreate ${shellQuote(serviceName)}`,
       });
     });
@@ -281,7 +282,7 @@ router.post('/:env/:containerName/update-env', async (req, res) => {
       const files = [];
       if (out.env !== null) files.push({ path: envPath, previous: envContent, next: out.env });
       if (out.compose !== null) files.push({ path: stackPath, previous: composeContent, next: out.compose });
-      await applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, files, upArgs: shellQuote(serviceName) });
+      await applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, project: res.locals.stack.project, files, upArgs: shellQuote(serviceName) });
     });
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'update-env', success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'update-env', durationMs: Date.now() - startTime, success: true }).catch(() => {});
@@ -308,7 +309,7 @@ router.post('/:env/:containerName/version-info', async (req, res) => {
   const server = db.prepare('SELECT * FROM servers WHERE env_key = ?').get(env);
   if (!server) return res.status(404).json({ error: `Unknown environment: ${env}` });
 
-  const stack = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? AND path = ?').get(server.id, stackPath);
+  const stack = res.locals.stack;
   const serverCfg = getServerConfig(server);
   const dc = composeCmd(server);
   if (!dc) return res.status(400).json({ error: INVALID_COMPOSE_CMD });
@@ -320,10 +321,11 @@ router.post('/:env/:containerName/version-info', async (req, res) => {
     try {
       labels = JSON.parse(await exec(conn, `docker inspect --format '{{json .Config.Labels}}' ${shellQuote(containerName)}`)) || {};
     } catch {}
-    if (labels[LABELS.service] && labels[LABELS.service] !== serviceName) labels = {};
+    // Only a container of this stack and service may say where its build info is.
+    if (labels[LABELS.service] !== serviceName || !containerInStack(labels, stack)) labels = {};
     const vi = resolveVersionInfo(labels, serviceName, parseVersionInfoJson(stack));
     if (!vi) return res.status(404).json({ error: 'No version info configured for this service' });
-    const raw = await exec(conn, `${dc} ${composeFileFlags(stackPath)} exec -T ${shellQuote(serviceName)} cat ${shellQuote(vi.path)}`);
+    const raw = await exec(conn, `${dc} ${composeArgs(res.locals.stack)} exec -T ${shellQuote(serviceName)} cat ${shellQuote(vi.path)}`);
     res.json(parseVersionInfo(raw, vi.format));
   } catch (err) {
     res.status(500).json({ error: err.message });
