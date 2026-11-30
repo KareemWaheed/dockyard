@@ -122,7 +122,7 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
 
   // writeFile sends the content on stdin; the command line (visible in ps) never carries it.
   {
-    const { writeFile } = require('./ssh');
+    const { writeFile, writeFileCommand } = require('./ssh');
     const seen = [];
     const writer = (code = 0) => ({
       exec(command, cb) {
@@ -137,9 +137,42 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
     });
     const secret = "DB_PASSWORD='p$ss #1 ✓'\n";
     await writeFile(writer(), "/srv/app/it's/.env", secret);
-    assert.deepStrictEqual(seen, [{ command: "cat > '/srv/app/it'\\''s/.env'", input: secret }]);
+    assert.deepStrictEqual(seen, [{ command: writeFileCommand("/srv/app/it's/.env"), input: secret }]);
+    assert.ok(seen[0].command.includes("'/srv/app/it'\\''s/.env'"), 'path shell-quoted');
     assert.ok(!seen[0].command.includes('p$ss') && !seen[0].command.includes(Buffer.from(secret).toString('base64')), 'content not in argv');
     await assert.rejects(writeFile(writer(1), '/x', 'y'), (err) => err.exitCode === 1 && /Permission denied/.test(err.message));
+
+    // The real command through a POSIX shell: content replaced via temp file + mv, mode kept,
+    // a symlinked target written through (the link survives), no temp file left behind.
+    const { spawnSync } = require('child_process');
+    if (spawnSync('sh', ['-c', 'exit 0']).status !== 0) {
+      console.log('ssh: real-shell writeFile checks SKIPPED (no sh found)');
+    } else {
+      const fs = require('fs');
+      const os = require('os');
+      const pathMod = require('path');
+      const dir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'dockyard-write-')).replace(/\\/g, '/');
+      const run = (target, input) => spawnSync('sh', ['-c', writeFileCommand(target)], { input, encoding: 'utf8' });
+      try {
+        fs.writeFileSync(`${dir}/.env`, 'OLD=1\n');
+        fs.chmodSync(`${dir}/.env`, 0o600);
+        let out = run(`${dir}/.env`, "NEW='x y'\n");
+        assert.strictEqual(out.status, 0, out.stderr);
+        assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n");
+        if (process.platform !== 'win32') assert.strictEqual(fs.statSync(`${dir}/.env`).mode & 0o777, 0o600, 'mode kept');
+        assert.deepStrictEqual(fs.readdirSync(dir).filter((f) => f.startsWith('.dockyard.')), [], 'no temp file left');
+        let linked = false;
+        try { fs.writeFileSync(`${dir}/real.env`, 'A=1\n'); fs.symlinkSync(`${dir}/real.env`, `${dir}/link.env`); linked = fs.lstatSync(`${dir}/link.env`).isSymbolicLink(); } catch { /* no symlinks here */ }
+        if (linked) {
+          out = run(`${dir}/link.env`, 'A=2\n');
+          assert.strictEqual(out.status, 0, out.stderr);
+          assert.ok(fs.lstatSync(`${dir}/link.env`).isSymbolicLink(), 'the link is kept');
+          assert.strictEqual(fs.readFileSync(`${dir}/real.env`, 'utf8'), 'A=2\n', 'written through to the target');
+        } else console.log('ssh: real-shell symlink write check SKIPPED (cannot create symlinks here)');
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
   }
 
   console.log('ssh exec tests passed');

@@ -143,8 +143,23 @@ async function readFile(conn, remotePath) {
 
 // The content goes over the channel's stdin, never into the command line: a command line is
 // visible to every user of the server (ps, /proc/<pid>/cmdline), and files can hold secrets.
+// It is written to a temp file (mktemp: mode 600) in the target's directory and moved over the
+// target only after all of stdin arrived, so a dropped connection never leaves the file empty or
+// cut short. The target's mode is copied to the temp file first (a 600 .env stays 600), and a
+// symlinked target is resolved so the link keeps pointing where it did.
+function writeFileCommand(remotePath) {
+  const p = shellQuote(remotePath);
+  return [
+    `t=$(readlink -f -- ${p} 2>/dev/null || printf '%s' ${p})`,
+    'tmp=$(mktemp "$(dirname -- "$t")/.dockyard.XXXXXX")',
+    'cat > "$tmp"',
+    '{ [ ! -e "$t" ] || chmod --reference="$t" "$tmp"; }',
+    'mv -f -- "$tmp" "$t"',
+  ].join(' && ') + ' || { rm -f -- "$tmp"; exit 1; }';
+}
+
 async function writeFile(conn, remotePath, content) {
-  await exec(conn, `cat > ${shellQuote(remotePath)}`, { input: Buffer.from(content) });
+  await exec(conn, writeFileCommand(remotePath), { input: Buffer.from(content) });
 }
 
 function disconnect(env) {
@@ -154,4 +169,4 @@ function disconnect(env) {
   }
 }
 
-module.exports = { DEFAULT_EXEC_TIMEOUT_MS, MAX_CHANNELS_PER_CONNECTION, acquireChannel, releaseChannel, connect, exec, readFile, writeFile, disconnect };
+module.exports = { DEFAULT_EXEC_TIMEOUT_MS, MAX_CHANNELS_PER_CONNECTION, acquireChannel, releaseChannel, connect, exec, readFile, writeFile, writeFileCommand, disconnect };
