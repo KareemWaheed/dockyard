@@ -265,7 +265,7 @@ docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 - A `.env` variable whose current quoted value continues on the next lines: "VAR spans several lines in .env; edit it by hand".
 - A rewrite that, read back, would change anything other than the edited entry (for example a YAML 1.1 number like `mode: 0440` changing meaning): "Rewriting the compose file would change other settings too; nothing was written."
 
-> **How files are written:** the content is sent on the command's stdin, so it never appears on a command line (where any user of the server could read it with `ps`). It first lands in a private temp file (`mktemp`, mode 600, in `$TMPDIR`); only if its byte count equals what was sent is it copied into the target in place (`cat "$tmp" > "<path>"`), then the temp file is removed. A dropped connection therefore never leaves the target empty or cut short ("short write: ..." error), and the target keeps its owner, group, mode, hard links and bind mounts; a symlinked target is written through. Needs only POSIX tools (`mktemp`, `cat`, `wc`) and a writable `$TMPDIR`.
+> **How files are written:** the content is sent on the command's stdin, so it never appears on a command line (where any user of the server could read it with `ps`). It first lands in a private temp file (`mktemp`, mode 600, in `$TMPDIR`); only if its byte count equals what was sent is the current file saved to a second temp file and the new content copied into the target in place (`cat "$tmp" > "<path>"`); if that copy fails part-way, the saved content is put back. Both temp files are then removed. A dropped connection therefore never leaves the target empty or cut short ("short write: ..." error), and the target keeps its owner, group, mode, hard links and bind mounts; a symlinked target is written through. Needs only POSIX tools (`mktemp`, `cat`, `wc`, `tr`) and a writable `$TMPDIR`. The exact command is under "Writing a file (all modifications)" below.
 
 > **One action per stack at a time:** Update Tag, Update Env, the Managed toggle and Add Service hold an in-process lock per environment and stack directory (the compose file and its `.env`) from the first read to the end of `up` and any rollback. A second action on the same stack waits for the first to finish instead of working from a stale read. The lock only covers this Dockyard process; edits made by hand on the server meanwhile are not serialised. SSH commands are abandoned after 15 minutes by default ("Command timed out after 900s and was abandoned; check the server"); the check and `up` have their own waits (see the time limits below: 120s and 960s by default). The connection sends keepalives, so a hung `up --pull` cannot hold the lock forever.
 
@@ -535,12 +535,27 @@ cat "/path/to/docker-compose.yml"
 
 ### Writing a file (all modifications)
 
-Every write uses the same pattern: one command that copies its stdin into the file, with the new content sent over the SSH channel's stdin (which is then closed):
+Every write is one command (`ssh.writeFileCommand`), with the new content sent over the SSH channel's stdin (which is then closed). `N` is the content's byte length and the path is shell-quoted; this is the command, one step per line (it is sent joined with `; `):
 
 ```bash
-tmp=$(mktemp); cat > "$tmp"   # stdin: the new content, byte for byte
-[ "$(wc -c < "$tmp")" = N ] && cat "$tmp" > "/path/to/file"; rm -f "$tmp"   # size-checked, written in place
+tmp=$(mktemp) || exit 1
+bak=$(mktemp) || { rm -f -- "$tmp"; exit 1; }
+cleanup() { rm -f -- "$tmp" "$bak"; }
+if ! cat > "$tmp"; then cleanup; exit 1; fi
+if [ "$(wc -c < "$tmp" | tr -d ' ')" != 'N' ]; then echo "short write: received a different size than the N bytes sent; the file was not changed" >&2; cleanup; exit 1; fi
+had=0; if [ -e '/path/to/file' ]; then cat '/path/to/file' > "$bak" || { echo "could not save the current file before writing; it was not changed" >&2; cleanup; exit 1; }; had=1; fi
+if ! cat "$tmp" > '/path/to/file'; then echo "writing failed part-way; restoring the previous content" >&2; if [ "$had" = 1 ]; then cat "$bak" > '/path/to/file'; else rm -f -- '/path/to/file'; fi; cleanup; exit 1; fi
+cleanup; exit 0
 ```
+
+1. **Stage:** stdin goes to a private temp file (`mktemp`: mode 600, in `$TMPDIR`; no write access to the target's directory is needed).
+2. **Size check:** its byte count must equal `N` (`tr -d ' '` because some `wc` implementations pad the number with spaces). A dropped connection delivers fewer bytes, so the target is never left empty or cut short ("short write: ..." error).
+3. **Save the current file:** when the target exists, its content is first copied to a second private temp file; if that fails, nothing is written.
+4. **Copy in place:** `cat "$tmp" > target` rewrites the existing file, so it keeps its inode, owner, group, mode, hard links and bind mounts; a symlinked target is written through.
+5. **Restore on failure:** if that copy fails part-way (disk full, I/O error), the saved content is put back; a target that did not exist before is removed.
+6. **Exit status:** both temp files are removed on every path; the command exits 0 only when the new content is in place, 1 otherwise (the message is on stderr and fails the action).
+
+Needs only POSIX tools (`mktemp`, `cat`, `wc`, `tr`) and a writable `$TMPDIR`.
 
 **Why stdin?** The content is never part of a shell command, so quotes, dollar signs, newlines and backslashes need no escaping, and it never appears on a command line: command lines are visible to every user of the server (`ps`, `/proc/<pid>/cmdline`), and a `.env` holds secrets. The path is shell-quoted; a non-zero exit (e.g. permission denied) fails the write as before.
 
@@ -571,7 +586,7 @@ When the image or an environment entry references `${VAR}` / `$VAR`, the value l
 1. Read it with one command: `cat` when it exists; when it does not and its directory exists and can be entered, it is created; any other case is an error
 2. Find the lines that set the variable (`VAR=`, `export VAR=`, `VAR = `); the last one is the one Compose uses and the one rewritten. If there is none, `VAR=value` is appended
 3. Write the value literally: plain values (`[A-Za-z0-9_./:@,+=%-]`) as is, anything else single-quoted (`VAR='p$ss #1'`); values with a single quote or a backslash are refused
-4. All other lines, comments and blank lines stay as they were; write back via `cat >` with the content on stdin
+4. All other lines, comments and blank lines stay as they were; write back with the staged write described under "Writing a file (all modifications)", the content on stdin
 
 Example `.env` — before:
 ```
@@ -617,11 +632,11 @@ Then `config -q` and `docker compose up -d "new-service"` (see **Validate and ro
 
 | Operation | File(s) touched | How content is modified | Written via |
 |---|---|---|---|
-| Update tag (hardcoded) | `docker-compose.yml` | the tag in the image scalar is replaced in place | `cat >` (content on stdin) |
-| Update tag (env var) | `.env` | last `VAR=` line rewritten (or appended) | `cat >` (content on stdin) |
-| Update env var (inline) | `docker-compose.yml` | entry replaced in place, or added (`$` → `$$`) | `cat >` (content on stdin) |
-| Update env var (env-file) | `.env` | last `VAR=` line rewritten (or appended), quoted when needed | `cat >` (content on stdin) |
-| Add new service | `docker-compose.yml` (+ `.env`) | service added under `services`; tag and secret values appended to `.env` (never overwritten) | `cat >` (content on stdin) |
+| Update tag (hardcoded) | `docker-compose.yml` | the tag in the image scalar is replaced in place | staged write, content on stdin (see "Writing a file") |
+| Update tag (env var) | `.env` | last `VAR=` line rewritten (or appended) | staged write, content on stdin (see "Writing a file") |
+| Update env var (inline) | `docker-compose.yml` | entry replaced in place, or added (`$` → `$$`) | staged write, content on stdin (see "Writing a file") |
+| Update env var (env-file) | `.env` | last `VAR=` line rewritten (or appended), quoted when needed | staged write, content on stdin (see "Writing a file") |
+| Add new service | `docker-compose.yml` (+ `.env`) | service added under `services`; tag and secret values appended to `.env` (never overwritten) | staged write, content on stdin (see "Writing a file") |
 
 **Nothing uses `sed`, `awk`, `grep -i`, or in-place regex on the YAML.** `.env` lines are matched by variable name only.
 
