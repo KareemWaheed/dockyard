@@ -158,13 +158,17 @@ function writeFileCommand(remotePath, byteLength) {
     'tmp=$(mktemp) || exit 1',
     'bak=$(mktemp) || { rm -f -- "$tmp"; exit 1; }',
     'cleanup() { rm -f -- "$tmp" "$bak"; }',
+    'had=0; copying=0',
+    // Puts the saved content back (or removes a file that did not exist before).
+    `restore() { if [ "$had" = 1 ]; then cat "$bak" > ${p}; else rm -f -- ${p}; fi; }`,
     // A killed shell (dropped connection: SIGHUP; Dockyard's timeout closing the channel) must not
-    // leave copies of the content (maybe secrets) in $TMPDIR.
-    "trap 'cleanup; exit 1' HUP INT TERM",
+    // leave copies of the content (maybe secrets) in $TMPDIR, nor a target cut short: killed during
+    // the in-place copy, it restores the saved content before removing the backup.
+    "trap 'if [ \"$copying\" = 1 ]; then restore; fi; cleanup; exit 1' HUP INT TERM",
     `if ! cat > "$tmp"; then cleanup; exit 1; fi`,
     `if [ "$(wc -c < "$tmp" | tr -d ' ')" != '${n}' ]; then echo "short write: received a different size than the ${n} bytes sent; the file was not changed" >&2; cleanup; exit 1; fi`,
-    `had=0; if [ -e ${p} ]; then cat ${p} > "$bak" || { echo "could not save the current file before writing; it was not changed" >&2; cleanup; exit 1; }; had=1; fi`,
-    `if ! cat "$tmp" > ${p}; then echo "writing failed part-way; restoring the previous content" >&2; if [ "$had" = 1 ]; then cat "$bak" > ${p}; else rm -f -- ${p}; fi; cleanup; exit 1; fi`,
+    `if [ -e ${p} ]; then cat ${p} > "$bak" || { echo "could not save the current file before writing; it was not changed" >&2; cleanup; exit 1; }; had=1; fi`,
+    `copying=1; if ! cat "$tmp" > ${p}; then echo "writing failed part-way; restoring the previous content" >&2; restore; cleanup; exit 1; fi; copying=0`,
     'cleanup; exit 0',
   ].join('; ');
 }

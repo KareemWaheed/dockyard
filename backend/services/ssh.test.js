@@ -194,6 +194,18 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
         assert.notStrictEqual(out.status, 0);
         assert.ok(!fs.existsSync(`${dir}/new.env`), 'no half-written new file');
         assert.deepStrictEqual(tmpLeft(), [], 'no temp file left');
+        // the shell is killed (dropped connection: SIGHUP/TERM) in the middle of the in-place copy:
+        // the trap puts the saved content back before deleting the backup
+        const killedCopy = 'cat() { if [ "$1" = "$tmp" ]; then printf HALF; kill -TERM $$; return 0; fi; command cat "$@"; }; ';
+        out = run(`${dir}/.env`, 'NEWER=1\n', undefined, killedCopy);
+        assert.notStrictEqual(out.status, 0, 'a killed copy fails the write');
+        assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n", 'previous content restored by the trap');
+        assert.deepStrictEqual(tmpLeft(), [], 'no temp file left after a killed copy');
+        // the same on a file that did not exist: the half-written file is removed
+        out = run(`${dir}/killed-new.env`, 'NEWER=1\n', undefined, killedCopy);
+        assert.notStrictEqual(out.status, 0);
+        assert.ok(!fs.existsSync(`${dir}/killed-new.env`), 'no half-written new file');
+        assert.deepStrictEqual(tmpLeft(), [], 'no temp file left');
         // a target whose directory does not exist: the copy cannot even open it
         out = run(`${dir}/missing-dir/.env`, 'X=1\n');
         assert.notStrictEqual(out.status, 0);

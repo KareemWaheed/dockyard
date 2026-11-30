@@ -3,7 +3,7 @@ const db = require('../db');
 const path = require('path').posix;
 const crypto = require('crypto');
 const { connect, exec, readFile, writeFile } = require('../services/ssh');
-const { validateAddService, planAddService, needsEnvFile, envRows } = require('../services/add-service');
+const { validateAddService, planAddService, needsEnvFile, envRows, refuseRouterInOtherStacks } = require('../services/add-service');
 const { decryptField } = require('../encryption');
 const { shellQuote } = require('../services/shell');
 const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
@@ -31,6 +31,23 @@ function sameDirFiles(server, stack) {
     const rowPaths = rowFiles(row).map((f) => path.normalize(f));
     if (!rowPaths.some((f) => path.dirname(f) === dir)) continue;
     rowPaths.filter((f) => f !== own).forEach((f) => files.add(f));
+  }
+  return [...files];
+}
+
+// Traefik router names are global on a Docker host, and several env rows may point at one host.
+const hostKey = (server) => String(server.host || '').trim().toLowerCase();
+
+// Every compose file of every stack row on this host (any env row with the same host) outside
+// this stack's directory: those in it are the stack's own file and its siblings, checked already.
+function otherStackFiles(server, stack) {
+  const dir = path.dirname(path.normalize(stack.path));
+  const rows = db.prepare('SELECT cs.*, s.host AS server_host FROM compose_stacks cs JOIN servers s ON s.id = cs.server_id ORDER BY cs.id').all()
+    .filter((row) => row.server_id === server.id || hostKey({ host: row.server_host }) === hostKey(server));
+  const files = new Set();
+  for (const row of rows) {
+    if (row.id === stack.id) continue;
+    rowFiles(row).map((f) => path.normalize(f)).filter((f) => path.dirname(f) !== dir).forEach((f) => files.add(f));
   }
   return [...files];
 }
@@ -203,7 +220,20 @@ router.post('/:env/:stackIdx', async (req, res) => {
         }
         if (content !== null) siblings.push({ path: file, content });
       }
-      if (def.traefik) await refuseRouterOnHost(conn, def.name);
+      if (def.traefik) {
+        await refuseRouterOnHost(conn, def.name);
+        const others = [];
+        for (const file of otherStackFiles(server, stack)) {
+          let content;
+          try {
+            content = await readOptionalFile({ exec, readFile }, conn, file);
+          } catch (err) {
+            throw new Error(`Cannot read ${file} to check Traefik router ${def.name}, so nothing was written: ${err.message}`);
+          }
+          if (content !== null) others.push({ path: file, content });
+        }
+        refuseRouterInOtherStacks(others, def.name);
+      }
       return { composeContent, envContent, siblings, snapshot: snapshotOf(composeContent, envContent, siblings, envBlocked), ...planAddService(composeContent, envContent, def, { composeDir, siblings, envBlocked }) };
     };
     // An existing .env that gets a secret is made private (600) first; a new one is created 600.
@@ -219,7 +249,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
     const create = () => withStackLock(stackLockKey(env, stack.path), async () => {
       const p = await plan();
       if (snapshot !== undefined && snapshot.split('.')[0] !== p.snapshot) {
-        throw new Error("The stack's files changed since the preview; nothing was written. Preview again");
+        throw Object.assign(new Error("The stack's files changed since the preview; nothing was written. Preview again"), { status: 409 });
       }
       // Last look right before writing: the lock only keeps out this process, not edits on the server.
       const composeNow = await readFile(conn, stack.path);
@@ -239,7 +269,9 @@ router.post('/:env/:stackIdx', async (req, res) => {
       const changedMode = tightens(p) ? await privateEnvMode(conn, envPath, true) : null;
       note = joinNotes(p.note, modeNote(changedMode, true));
       const files = [{ path: stack.path, previous: p.composeContent, next: p.compose }];
-      if (p.env !== null) files.push({ path: envPath, previous: p.envContent, next: p.env, createMode: '600', ensureMode: tightens(p) ? '600' : undefined });
+      // 600 is enforced again right before the write only when this request had to tighten it: an
+      // .env already private (400, 700...) keeps its mode.
+      if (p.env !== null) files.push({ path: envPath, previous: p.envContent, next: p.env, createMode: '600', ensureMode: changedMode ? '600' : undefined });
       try {
         await applyComposeChange({ conn, exec, readFile, writeFile }, {
           dc, stackPath: stack.path, project: composeProject(stack), files, upArgs: shellQuote(name),
@@ -251,13 +283,15 @@ router.post('/:env/:stackIdx', async (req, res) => {
       }
     });
     // Traefik router names are global on the host, so the router check and the deploy that adds
-    // the router must not overlap with another stack's: a per-server lock, always taken outside
-    // the stack lock (one fixed order, so two requests never wait on each other's lock). Its key has
-    // two NUL separators, so it can never equal a stack key (`<env>\0<dir>`; a path has no NUL).
-    await (def.traefik ? withStackLock(`${env}\0\0traefik-routers`, create) : create());
+    // the router must not overlap with another stack's: a per-host lock (env rows sharing a host
+    // share it), always taken outside the stack lock (one fixed order, so two requests never wait
+    // on each other's lock). Its key has two NUL separators, so it can never equal a stack key
+    // (`<env>\0<dir>`; a path has no NUL). It is held through `up`, so the container that carries
+    // the router exists before the next request checks.
+    await (def.traefik ? withStackLock(`${hostKey(server)}\0\0traefik-routers`, create) : create());
     res.json(note ? { ok: true, note } : { ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status === 409 ? 409 : 500).json({ error: err.message });
   }
 });
 

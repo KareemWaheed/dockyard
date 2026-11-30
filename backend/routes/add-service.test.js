@@ -221,6 +221,14 @@ server.listen(0, async () => {
     res = await post(port, { ...secretSvc, name: 'pay0' });
     assert.deepStrictEqual(await res.json(), { ok: true });
     assert.ok(!calls.exec.some((c) => c.startsWith('chmod')), 'no chmod for mode 000');
+    assert.ok(!calls.exec.some((c) => c.includes('chmod')), 'not even right before the write');
+    // an .env already private but not 600 (400) keeps its mode: nothing makes it writable
+    calls.modes[ENV] = '400';
+    calls.exec.length = 0;
+    res = await post(port, { ...secretSvc, name: 'pay400' });
+    assert.deepStrictEqual(await res.json(), { ok: true });
+    assert.ok(!calls.exec.some((c) => c.includes('chmod')), calls.exec.join('\n'));
+    assert.strictEqual(calls.modes[ENV], '400', 'mode kept');
     calls.modes[ENV] = '600';
     // the chmod runs only after the last changed-files check; if the write is then rolled back,
     // the content is restored but the 600 stays, and the error says so
@@ -357,7 +365,7 @@ server.listen(0, async () => {
     files[ENV] += 'OTHER=1\n'; // edited by hand on the server after the preview
     calls.ops.length = 0;
     res = await post(port, { ...snapSvc, snapshot });
-    assert.strictEqual(res.status, 500);
+    assert.strictEqual(res.status, 409, 'a stale preview is a conflict the client can recover from');
     assert.match((await res.json()).error, /files changed since the preview; nothing was written\. Preview again/);
     assert.ok(!calls.ops.some((o) => o.startsWith('write ')), 'no write');
     files[ENV] = envBeforeSnap;
@@ -445,8 +453,34 @@ server.listen(0, async () => {
     assert.match((await res.json()).error, /probably left by an earlier attempt.*docker rm hostclash/);
     calls.hostLabels = '';
 
+    // a router declared in another stack's compose file is refused even with no container
+    // (never started, brought down, or its start timed out)
+    const OTHER_PATH = '/srv/other/docker-compose.yml';
+    files[OTHER_PATH] = 'services:\n  claimed:\n    image: c:1\n    labels:\n      - traefik.http.routers.claimed.rule=Host(`c.example.com`)\n';
+    res = await post(port, { ...routed, name: 'claimed', dryRun: true });
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /Traefik router claimed is already used by service claimed of \/srv\/other\/docker-compose\.yml/);
+    // ... also on another env row that points at the same host (router names are per host)
+    const sid2 = db.prepare("INSERT INTO servers (env_key, name, host, ssh_username) VALUES ('dev2','dev2',' H ','u')").run().lastInsertRowid;
+    const THIRD = '/srv/third/docker-compose.yml';
+    db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Third', ?)").run(sid2, THIRD);
+    files[THIRD] = 'services:\n  t:\n    image: t:1\n    labels:\n      traefik.http.services.thirdrt.loadbalancer.server.port: "80"\n';
+    res = await post(port, { ...routed, name: 'thirdrt', dryRun: true });
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /Traefik router thirdrt is already used by service t of \/srv\/third\/docker-compose\.yml/);
+    // a stack file that cannot be parsed is not guessed at
+    files[THIRD] = 'services: [unclosed\n';
+    res = await post(port, { ...routed, name: 'fresh', dryRun: true });
+    assert.match((await res.json()).error, /Cannot parse \/srv\/third\/docker-compose\.yml to check Traefik router fresh/);
+    files[THIRD] = 'services:\n  t:\n    image: t:1\n';
+    // a non-routed service does not read the other stacks at all
+    calls.ops.length = 0;
+    res = await post(port, { name: 'plain', image: 'p:1', dryRun: true });
+    assert.strictEqual(res.status, 200);
+    assert.ok(!calls.ops.some((o) => o.includes(THIRD)), 'other stacks not read');
+
     // two stacks in different directories create the same Traefik router at once: the host-wide
-    // check and the deploy run under one per-server lock, so the second sees the first's container
+    // check and the deploy run under one per-host lock, so the second sees the first's container
     const OTHER = '/srv/other/docker-compose.yml';
     const otherId = db.prepare('SELECT id FROM compose_stacks WHERE path = ?').get(OTHER).id;
     files[OTHER] = 'services:\n  web:\n    image: w:1\n';

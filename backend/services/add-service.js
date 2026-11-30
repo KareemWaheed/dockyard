@@ -139,6 +139,26 @@ function refuseRouterInUse(files, router) {
   });
 }
 
+// The compose files of the server's other stacks ({ path, content }): a service there that declares
+// the router through its labels claims it too, even while it has no container (never started,
+// brought down, or its start timed out). A file that cannot be parsed is not guessed at.
+function refuseRouterInOtherStacks(files, router) {
+  for (const f of files) {
+    let parsed;
+    try {
+      [parsed] = parseFiles([f]);
+    } catch (err) {
+      throw new Error(`Cannot parse ${f.path} to check Traefik router ${router}, so nothing was written: ${err.message}`);
+    }
+    for (const [svcName, svc] of servicesOf(parsed)) {
+      const labels = labelsToObject(svc && svc.labels);
+      if (Object.keys(labels).some((k) => k.startsWith(`traefik.http.routers.${router}.`) || k.startsWith(`traefik.http.services.${router}.`))) {
+        throw new Error(`Traefik router ${router} is already used by ${who(parsed, svcName, false)}. Choose another service name.`);
+      }
+    }
+  }
+}
+
 // Every string in a parsed compose value, nested or not.
 function strings(value, out = []) {
   if (typeof value === 'string') out.push(value);
@@ -338,5 +358,5 @@ function needsEnvFile(def) {
 
 module.exports = {
   MASK, MIDDLEWARES, tagVarName, secretVarName, validateAddService, traefikLabels, planAddService, needsEnvFile, envRows,
-  referencedVars, rawEnvValue, sameEnvText,
+  referencedVars, rawEnvValue, sameEnvText, refuseRouterInOtherStacks,
 };
