@@ -53,6 +53,20 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
   assert.ok(Date.now() - started < 2000, 'rejected promptly');
   await new Promise((r) => setImmediate(r));
   assert.strictEqual(closed, 1, 'stream closed once');
+  // A channel that never opens (exec never calls back) times out too, flagged as timedOut.
+  await assert.rejects(exec({ exec() {} }, 'x', { timeoutMs: 30 }), (err) => err.timedOut === true && /timed out after 30ms/.test(err.message));
+  // A late callback after the timeout closes the channel it was handed and changes nothing.
+  let lateCb;
+  let lateClosed = 0;
+  await assert.rejects(exec({ exec(_c, cb) { lateCb = cb; } }, 'x', { timeoutMs: 30 }), /timed out/);
+  const late = new EventEmitter();
+  late.stderr = new EventEmitter();
+  late.close = () => { lateClosed += 1; };
+  lateCb(null, late);
+  assert.strictEqual(lateClosed, 1);
+  // A channel error before the timeout rejects with that error.
+  await assert.rejects(exec({ exec(_c, cb) { cb(new Error('channel open failed')); } }, 'x', { timeoutMs: 1000 }), /channel open failed/);
+
   // The default is generous (15 minutes).
   assert.strictEqual(require('./ssh').DEFAULT_EXEC_TIMEOUT_MS, 15 * 60 * 1000);
 

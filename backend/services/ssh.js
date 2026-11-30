@@ -61,33 +61,42 @@ const DEFAULT_EXEC_TIMEOUT_MS = 15 * 60 * 1000;
 
 function exec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
-    conn.exec(command, (err, stream) => {
-      if (err) return reject(err);
-      let settled = false;
-      const timer = setTimeout(() => {
-        settled = true;
-        try { stream.close(); } catch { /* already gone */ }
-        reject(new Error(`Command timed out after ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`} and was abandoned; check the server`));
-      }, timeoutMs);
+    let settled = false;
+    let stream = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    // Armed before the channel is opened, so a stalled channel setup times out too.
+    const timer = setTimeout(() => {
+      if (stream) { try { stream.close(); } catch { /* already gone */ } }
+      const failure = new Error(`Command timed out after ${timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`} and was abandoned; check the server`);
+      failure.timedOut = true; // the remote command may still be running: its outcome is unknown
+      finish(reject, failure);
+    }, timeoutMs);
+    conn.exec(command, (err, channel) => {
+      if (err) return finish(reject, err);
+      stream = channel;
+      if (settled) { try { channel.close(); } catch { /* already gone */ } return undefined; }
       // Keep the raw bytes and decode once: a multibyte UTF-8 character split across
       // two chunks would be corrupted if each chunk were decoded on its own.
       const out = [];
       const errOut = [];
-      stream.on('data', (d) => out.push(Buffer.from(d)));
-      stream.stderr.on('data', (d) => errOut.push(Buffer.from(d)));
-      stream.on('close', (code) => {
-        clearTimeout(timer);
-        if (settled) return;
-        settled = true;
+      channel.on('data', (d) => out.push(Buffer.from(d)));
+      channel.stderr.on('data', (d) => errOut.push(Buffer.from(d)));
+      channel.on('close', (code) => {
         const stdout = Buffer.concat(out).toString('utf8');
         const stderr = Buffer.concat(errOut).toString('utf8');
         if (code !== 0) {
           const failure = new Error(`Command failed (exit ${code}): ${stderr || stdout}`);
           failure.exitCode = code; // callers can tell a failed `test -e` from a broken connection
-          return reject(failure);
+          return finish(reject, failure);
         }
-        resolve(stdout);
+        return finish(resolve, stdout);
       });
+      return undefined;
     });
   });
 }
