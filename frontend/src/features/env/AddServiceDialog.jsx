@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -20,14 +20,19 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
   const qc = useQueryClient();
   const [form, setForm] = useState(emptyForm);
   const [cloneFrom, setCloneFrom] = useState('');
-  const [preview, setPreview] = useState(null); // { yaml, env } for the form as it was previewed
+  // { body, preview }: the exact request body that was previewed and the server's answer.
+  const [previewed, setPreviewed] = useState(null);
+  const preview = previewed?.preview;
+  // Bumped on every edit, so a dry run answered after an edit is dropped.
+  const editSeq = useRef(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  // Any edit drops the preview: Create only ever sends what was last previewed.
+  // Any edit drops the preview: Create only ever sends the body that was previewed.
   const update = (patch) => {
+    editSeq.current += 1;
     setForm((f) => ({ ...f, ...patch }));
-    setPreview(null);
+    setPreviewed(null);
   };
   const updateTraefik = (patch) => update({ traefik: { ...form.traefik, ...patch } });
   const updateRow = (i, patch) => update({ env: form.env.map((r, j) => (j === i ? { ...r, ...patch } : r)) });
@@ -39,7 +44,8 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
     const c = existing.find((x) => x.name === src);
     if (!c) return;
     const { repo, tag } = splitImage(c.image || '');
-    update({ repo, tag, env: Object.entries(c.env || {}).map(([k, v]) => envRow(k, v)) });
+    // A digest (repo@sha256:...) is not a tag: leave Tag for the user to fill.
+    update({ repo, tag: (c.image || '').includes('@') ? '' : tag, env: Object.entries(c.env || {}).map(([k, v]) => envRow(k, v)) });
   };
 
   const toggleMiddleware = (m, on) => {
@@ -48,22 +54,32 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
     updateTraefik({ middlewares: MIDDLEWARES.filter((x) => set.has(x)) });
   };
 
-  const send = async (dryRun) => {
+  const runPreview = async () => {
     const invalid = validateForm(form);
     if (invalid) return setError(invalid);
+    const body = buildPayload(form);
+    const seq = editSeq.current;
     setBusy(true);
     setError('');
     try {
-      const body = buildPayload(form);
-      if (dryRun) {
-        const r = await addService(env, stackIdx, { ...body, dryRun: true });
-        setPreview(r.preview);
-      } else {
-        await addService(env, stackIdx, body);
-        toast.success(`${body.name} added to ${stackName} on ${env.toUpperCase()}`);
-        qc.invalidateQueries({ queryKey: qk.containers(env) });
-        onOpenChange(false);
-      }
+      const r = await addService(env, stackIdx, { ...body, dryRun: true });
+      if (seq === editSeq.current) setPreviewed({ body, preview: r.preview });
+    } catch (err) {
+      if (seq === editSeq.current) setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const create = async () => {
+    const { body } = previewed;
+    setBusy(true);
+    setError('');
+    try {
+      const r = await addService(env, stackIdx, body);
+      toast.success(`${body.name} added to ${stackName} on ${env.toUpperCase()}${r?.note ? ` (${r.note})` : ''}`);
+      qc.invalidateQueries({ queryKey: qk.containers(env) });
+      onOpenChange(false);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -73,7 +89,8 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
 
   const submit = (e) => {
     e.preventDefault();
-    send(!preview);
+    if (busy) return;
+    if (previewed) create(); else runPreview();
   };
 
   const t = form.traefik;
@@ -84,6 +101,7 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <form onSubmit={submit} className="space-y-3">
           <DialogHeader><DialogTitle>Add service to {stackName}</DialogTitle></DialogHeader>
+          <fieldset disabled={busy} className="min-w-0 space-y-3">
           {existing.length > 0 && (
             <div className="space-y-1.5">
               <Label htmlFor="svc-clone">Start from an existing service (optional)</Label>
@@ -158,6 +176,9 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
           </fieldset>
 
           <p className="text-xs text-muted-foreground">container_name and the com.dockyard.managed=true label are added automatically.</p>
+          </fieldset>
+          {/* Always rendered so screen readers announce the preview when it appears. */}
+          <div aria-live="polite">
           {preview && (
             <section aria-label="Preview" className="space-y-2">
               <h3 className="text-sm font-medium">docker-compose.yml</h3>
@@ -170,9 +191,11 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
                   </pre>
                 </>
               )}
+              {preview.note && <p className="text-xs text-muted-foreground">{preview.note}</p>}
             </section>
           )}
-          {error && <p className="text-xs text-bad">{error}</p>}
+          </div>
+          {error && <p role="alert" className="text-xs text-bad">{error}</p>}
           <DialogFooter>
             <Button type="submit" disabled={busy}>
               {preview ? (busy ? 'Creating…' : 'Create service') : (busy ? 'Checking…' : 'Preview')}

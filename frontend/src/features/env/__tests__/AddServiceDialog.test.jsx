@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { screen, within, waitFor } from '@testing-library/react';
+import { screen, within, waitFor, fireEvent, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as api from '@/lib/api';
 import { renderWithProviders } from '@/test/renderWithProviders';
@@ -20,7 +20,10 @@ const previewResponse = {
   },
 };
 
-const existing = [{ name: 'web', image: 'reg.example:5000/web:prod-3', env: { TZ: 'UTC', API_TOKEN: 't' } }];
+const existing = [
+  { name: 'web', image: 'reg.example:5000/web:prod-3', env: { TZ: 'UTC', API_TOKEN: 't' } },
+  { name: 'pinned', image: 'reg/pinned@sha256:abc123', env: {} },
+];
 const renderDialog = (props = {}) => {
   const onOpenChange = vi.fn();
   renderWithProviders(<AddServiceDialog env="stage" stackIdx={0} stackName="Main" existing={existing} open onOpenChange={onOpenChange} {...props} />);
@@ -140,5 +143,52 @@ describe('AddServiceDialog', { timeout: 20000 }, () => {
     await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
     expect(await within(dialog).findByText(/TAG_BETA_BACKEND is already set/)).toBeInTheDocument();
     expect(within(dialog).queryByRole('button', { name: 'Create service' })).toBeNull();
+  });
+  it('disables the form while a preview runs and drops a preview answered after an edit', async () => {
+    let answer;
+    api.addService.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    const { dialog, user } = renderDialog();
+    await fillBasics(user, dialog);
+    await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
+    const tag = within(dialog).getByLabelText('Tag');
+    expect(tag).toBeDisabled();
+    expect(within(dialog).getByLabelText('Service name')).toBeDisabled();
+    expect(within(dialog).getByRole('checkbox', { name: 'Route through Traefik' })).toBeDisabled();
+    // An edit that still gets through (e.g. programmatic) makes the pending answer stale.
+    fireEvent.change(tag, { target: { value: 'stage-13' } });
+    await act(async () => answer(previewResponse));
+    await waitFor(() => expect(tag).toBeEnabled());
+    expect(within(dialog).queryByRole('region', { name: 'Preview' })).toBeNull();
+    expect(within(dialog).getByRole('button', { name: 'Preview' })).toBeInTheDocument();
+    expect(api.addService).toHaveBeenCalledTimes(1);
+  });
+
+  it('creates with exactly the body that was previewed, and shows the .env permission note', async () => {
+    api.addService.mockImplementation(async (_e, _i, body) => (body.dryRun
+      ? { ok: true, preview: { ...previewResponse.preview, note: '.env was mode 644; it will be set to 600 because it now holds secrets' } }
+      : { ok: true }));
+    const { dialog, user } = renderDialog();
+    await fillBasics(user, dialog);
+    await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
+    const preview = await within(dialog).findByRole('region', { name: 'Preview' });
+    expect(preview).toHaveTextContent('it will be set to 600');
+    const { dryRun, ...previewedBody } = api.addService.mock.calls[0][2];
+    expect(dryRun).toBe(true);
+    await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
+    await waitFor(() => expect(api.addService).toHaveBeenCalledTimes(2));
+    expect(api.addService.mock.calls[1][2]).toEqual(previewedBody);
+  });
+
+  it('leaves Tag empty when starting from a digest-pinned image', async () => {
+    const { dialog, user } = renderDialog();
+    await user.selectOptions(within(dialog).getByLabelText(/Start from an existing service/), 'pinned');
+    expect(within(dialog).getByLabelText('Image repository')).toHaveValue('reg/pinned');
+    expect(within(dialog).getByLabelText('Tag')).toHaveValue('');
+  });
+
+  it('announces errors as alerts', async () => {
+    const { dialog, user } = renderDialog();
+    await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(/Service name/);
   });
 });
