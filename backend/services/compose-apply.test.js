@@ -56,7 +56,7 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
       { path: ENV, previous: null, next: 'A=1\n' },
       { path: STACK, previous: 'old', next: 'broken' },
     ] }),
-    (err) => /check failed/.test(err.message) && /config -q error/.test(err.message) && /restored/.test(err.message),
+    (err) => /check failed/.test(err.message) && /config -q error/.test(err.message) && /restored/.test(err.message) && !/containers already recreated/.test(err.message),
   );
   assert.deepStrictEqual(r.files, { [STACK]: 'old' }, 'compose restored, new .env removed');
   assert.ok(!r.log.some((c) => c.includes(' up -d')), 'up not run after a failed check');
@@ -65,7 +65,8 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
   r = fakeRemote({ [STACK]: 'old', [ENV]: 'T=1\n' }, { failOn: [' up -d'] });
   await assert.rejects(
     applyComposeChange(r.ssh, { ...base, files: [{ path: ENV, previous: 'T=1\n', next: 'T=2\n' }] }),
-    (err) => /Deploy failed/.test(err.message) && /up -d error/.test(err.message) && /restored/.test(err.message),
+    (err) => /Deploy failed/.test(err.message) && /up -d error/.test(err.message) && /restored/.test(err.message)
+      && /containers already recreated by up keep the new settings; check the running stack/.test(err.message),
   );
   assert.strictEqual(r.files[ENV], 'T=1\n');
 

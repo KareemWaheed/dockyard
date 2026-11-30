@@ -66,7 +66,7 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
   try {
     await exec(conn, `${compose} up -d ${upArgs}`);
   } catch (err) {
-    throw new Error(`Deploy failed: ${err.message} ${await restore()}`);
+    throw new Error(`Deploy failed: ${err.message} ${await restore()} Only files are rolled back: containers already recreated by up keep the new settings; check the running stack.`);
   }
 }
 
