@@ -85,6 +85,7 @@ router.post("/servers", (req, res) => {
     })();
   } catch (err) {
     if (err instanceof StackConflict) return res.status(400).json({ error: err.message });
+    if (err instanceof StaleStack) return res.status(409).json({ error: err.message });
     throw err;
   }
   res.json({ id: serverId });
@@ -101,8 +102,13 @@ router.post("/servers", (req, res) => {
 //     containers, or with no poll in the last two minutes, is hidden instead, unless a manual
 //     entry of this save takes its compose file (detected -> manual in one save): then it is
 //     deleted, since the manual stack now owns those containers.
-//   - Two entries for one path are refused (StackConflict).
+//   - Refused (StackConflict, 400): two manual entries for one file, two detected rows for one
+//     (file list, project), and a manual entry (new, or a changed path) for the file of a detected
+//     stack, unless that detected stack is removed in the same save (deletedIds) to take it over.
+//   - Refused (StaleStack, 409): an entry whose id no longer exists (the form is stale; inserting it
+//     as a new manual row could bring back a removed detected stack as a manual one).
 class StackConflict extends Error {}
+class StaleStack extends Error {}
 function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {}) {
   const existing = db.prepare("SELECT * FROM compose_stacks WHERE server_id = ? ORDER BY id").all(serverId);
   const byId = new Map(existing.map((r) => [r.id, r]));
@@ -122,8 +128,10 @@ function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {})
     const target = new Array(stacks.length); // payload index -> existing row
     const kept = new Set();
     stacks.forEach((stack, i) => {
-      const row = stack.id != null ? byId.get(Number(stack.id)) : undefined;
-      if (row && !kept.has(row.id)) { target[i] = row; kept.add(row.id); }
+      if (stack.id == null) return;
+      const row = byId.get(Number(stack.id));
+      if (!row) throw new StaleStack(`Stack ${stack.name || stack.path} no longer exists; reload the settings and try again`);
+      if (!kept.has(row.id)) { target[i] = row; kept.add(row.id); }
     });
     stacks.forEach((stack, i) => {
       if (target[i] || stack.id != null || !stack.path) return;
@@ -137,8 +145,17 @@ function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {})
       if (keys.has(key)) throw new StackConflict(`Two stacks use the same compose file: ${key}`);
       keys.set(key, name);
     };
+    // A manual entry for a detected stack's file takes that stack over only when the same save
+    // removes it; otherwise both would claim the file.
+    const takesDetected = (stack, row) => {
+      const key = manualKey(stack.path);
+      if (row && (row.auto || manualKey(row.path) === key)) return;
+      const auto = existing.find((r) => r.auto && !deleted.has(r.id) && filesKey(r) === key);
+      if (auto) throw new StackConflict(`${key} is the detected stack "${auto.name}"; remove it in the same save to register its file by hand`);
+    };
     stacks.forEach((stack, i) => {
       const row = target[i];
+      takesDetected(stack, row);
       const viJson = JSON.stringify(stack.versionInfo || {});
       const hidden = stack.hidden ? 1 : 0;
       if (row) {
@@ -208,6 +225,7 @@ router.put("/servers/:id", (req, res) => {
     save();
   } catch (err) {
     if (err instanceof StackConflict) return res.status(400).json({ error: err.message });
+    if (err instanceof StaleStack) return res.status(409).json({ error: err.message });
     throw err;
   }
   // Drop cached SSH connection so next request reconnects

@@ -11,7 +11,7 @@ const {
   groupContainers, syncDetectedStacks, resolveStackRef, resolveVersionInfo, composeArgs,
   stackKeyFromLabels, defaultStackName, isMultiFile, labelsMatchDetectedRow,
 } = require('./stacks');
-const { recordOccupied, rowHasContainers } = require('./stack-presence');
+const { recordOccupied, clearOccupied, rowHasContainers } = require('./stack-presence');
 
 const L = {
   files: 'com.docker.compose.project.config_files',
@@ -212,7 +212,8 @@ const containers = [
   const { stacks } = groupContainers([c('api', BETA, { labels }), c('web', BETA), c('db', BETA)], [row(1, BETA, { version_info_json: JSON.stringify(vi), auto: 1 })]);
   assert.deepStrictEqual(Object.fromEntries(stacks[0].containers.map((x) => [x.name, x.hasVersionInfo])), { api: true, db: false, web: true });
 
-  assert.strictEqual(labelsMatchDetectedRow(c('x', MULTI).labels, row(1, MULTI, { auto: 1 })), true);
+  assert.strictEqual(labelsMatchDetectedRow(c('x', MULTI, { project: 'app' }).labels, row(1, MULTI, { auto: 1, project: 'app' })), true);
+  assert.strictEqual(labelsMatchDetectedRow(c('x', MULTI).labels, row(1, MULTI, { auto: 1 })), false, 'project must match (none recorded)');
   assert.strictEqual(labelsMatchDetectedRow(c('x', MULTI).labels, row(1, MULTI, { auto: 1, project: 'other' })), false, 'another project');
   assert.strictEqual(labelsMatchDetectedRow(c('x', INFRA).labels, row(1, OLD_LE, { auto: 1 })), false);
   assert.strictEqual(labelsMatchDetectedRow(c('x', BETA).labels, row(1, BETA)), false, 'manual rows go by their ps');
@@ -224,6 +225,8 @@ assert.strictEqual(rowHasContainers(1, 5, 2000), true);
 assert.strictEqual(rowHasContainers(1, 6, 2000), false);
 assert.strictEqual(rowHasContainers(1, 6, 1000 + 3 * 60 * 1000), null, 'stale poll');
 assert.strictEqual(rowHasContainers(2, 6, 2000), null, 'no poll');
+clearOccupied(1);
+assert.strictEqual(rowHasContainers(1, 6, 2000), null, 'a failed poll forgets the last one');
 
 // ── DB: sync + resolve ────────────────────────────────────────────────────
 const db = require('../db');

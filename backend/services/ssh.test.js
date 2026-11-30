@@ -95,6 +95,28 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
     for (let i = 0; i < max + 2; i++) await assert.rejects(exec(failing, 'x'), /channel open failed/);
   }
 
+  // A log stream holding slots (acquireChannel) makes exec wait until it releases one.
+  {
+    const { MAX_CHANNELS_PER_CONNECTION: max, acquireChannel, releaseChannel } = require('./ssh');
+    const conn = {
+      exec(_c, cb) {
+        const ch = new EventEmitter();
+        ch.stderr = new EventEmitter();
+        ch.close = () => {};
+        cb(null, ch);
+        setImmediate(() => { ch.emit('data', Buffer.from('ran')); ch.emit('close', 0); });
+      },
+    };
+    for (let i = 0; i < max; i++) await acquireChannel(conn);
+    let done = false;
+    const run = exec(conn, 'x').then((v) => { done = true; return v; });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(done, false, 'waits while every slot is held');
+    releaseChannel(conn);
+    assert.strictEqual(await run, 'ran');
+    for (let i = 1; i < max; i++) releaseChannel(conn);
+  }
+
   // The default is generous (15 minutes).
   assert.strictEqual(require('./ssh').DEFAULT_EXEC_TIMEOUT_MS, 15 * 60 * 1000);
 

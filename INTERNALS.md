@@ -132,15 +132,18 @@ docker ps -a --no-trunc --format "{{.ID}}"
 docker inspect "id1" "id2" ...
 ```
 
-All commands share the server's one SSH connection; `ssh.exec` runs at most 8 channels on it at once and queues the rest (sshd allows 10 sessions per connection by default).
+All commands share the server's one SSH connection; `ssh.exec` runs at most 8 channels on it at once and queues the rest (sshd allows 10 sessions per connection by default). An open log stream holds one of those slots until it ends or its socket closes.
+
+A poll that fails (503) also forgets which stacks had containers, so a Settings Remove made before the next good poll hides a detected stack instead of deleting it.
 
 A container removed between 2 and 3 (e.g. during a recreate) makes `docker inspect` exit 1, but it still prints the others: that output is used. Output that does not parse lists everything again once; if that fails too the poll fails (503) with the parse error, the output's length and the first line of inspect's stderr, never the output itself (it holds env vars and args).
 
 **Manual stacks** get exactly the containers their `compose ps` lists, merged with the inspect data (a container two manual stacks list shows under both, as before). A manual stack with no containers still shows, empty, so a stack can be registered before it is started.
 
 If a manual stack's `compose ps` fails:
-- a failure without an exit code (the channel could not open, a timeout) is retried once;
-- the stack shows the first line of the error, with no containers (the full text goes to the server log, and the first line is kept as the row's `last_error`, shown in Settings, also for a hidden stack); the rest of the dashboard still loads;
+- the poll gives each `compose ps` 30 seconds (not the 15-minute limit of deploy commands); a timeout is not retried; any other failure without an exit code (a channel that could not open, or output that does not parse) is retried once;
+- the error shown is the line that explains it, skipping Compose warnings printed before it;
+- the stack shows that one line, with no containers (the full text goes to the server log, and the first line is kept as the row's `last_error`, shown in Settings, also for a hidden stack); the rest of the dashboard still loads;
 - containers carrying that stack's compose file are left out on that poll (they may be its containers);
 - detected groups still show, but if the failure has an exit code (e.g. the file was deleted) and the stack is not hidden, no row is inserted that poll for a group in the same directory (its first file's directory or its `working_dir` is the stack file's directory). Other groups get their rows as usual.
 
@@ -161,7 +164,7 @@ If a manual stack's `compose ps` fails:
 
 **Commands.** A manual stack runs exactly as before: `docker compose -f "<path>" ...`, no `-p`. A detected stack runs with its project and every file, in order: `docker compose -p "letsencrypt-docker-compose" -f "/home/ec2-user/stacks/infra/docker-compose.yml" restart nginx`. The `-p` makes a stack started with `-p` resolve to its own project; every file is passed because a command with only some of a multi-file stack's files would recreate containers without the others' settings. On a multi-file stack Restart, Up, Force Recreate, Pull & Recreate, Stop, logs and build info work; the file edits (Update Tag, Update Env, Managed toggle, Add Service) are refused ("This stack uses several compose files (...); Dockyard only edits single-file stacks. Edit it by hand.").
 
-**Addressing a stack.** Action routes take the row's exact `stackPath` plus the `stackId` the dashboard sends: the row with that id is used when its path matches; otherwise the row with that path, a manual one first (one file can be a manual stack and a detected stack of another project). Add Service takes `POST /api/services/:env/id:<row id>` (the dashboard sends the id); an absolute path or a plain index into the rows in id order still works (`resolveStackRef` in `services/stacks.js`).
+**Addressing a stack.** Action routes take the row's exact `stackPath` plus the `stackId` the dashboard sends. With a `stackId`, that row must still exist with that path; otherwise the request is refused with 409 ("This stack changed since the page loaded; refresh and try again"), since another project may own the file now. Only a request without a `stackId` (an older client) falls back to the row with that path, a manual one first (one file can be a manual stack and a detected stack of another project). Add Service takes `POST /api/services/:env/id:<row id>` (the dashboard sends the id); an absolute path or a plain index into the rows in id order still works (`resolveStackRef` in `services/stacks.js`).
 
 ---
 
@@ -171,12 +174,18 @@ Fetched on demand when the drawer's Build info tab opens:
 
 ```bash
 docker inspect --format '{{json .Config.Labels}}' "container-name"
-docker compose -f "/path/to/docker-compose.yml" ps --all --format json   # manual stack, only when the container has a version-info label
-docker compose [-p project] -f "/path/to/docker-compose.yml" exec -T "service" cat "/app/git.properties"
+# manual stack: is the container one of its `compose ps` containers?
+docker compose -f "/path/to/docker-compose.yml" ps --all --format json
+# manual stack
+docker compose -f "/path/to/docker-compose.yml" exec -T "service" cat "/app/git.properties"
+# detected stack: its project and every compose file
+docker compose -p "project" -f "/srv/app/docker-compose.yml" -f "/srv/app/docker-compose.prod.yml" exec -T "service" cat "/app/git.properties"
 ```
 
+First the container must belong to the requested stack: for a manual stack its `compose ps` lists it; for a detected stack its labels carry the stack's file list **and** project. Otherwise the request is refused (404 "<container> is not part of this stack") before either source below is used.
+
 Where the file is comes from, in order:
-1. the container's labels `com.dockyard.version-info.path` and `com.dockyard.version-info.format` (`json` or `properties`; without a format, a path ending in `.json` is json). The path must be absolute and named `git.properties`, `build-info.json` or `version.json`; any other path or format is ignored. Labels are read from the container on the server, never from the request, and only used when the container's service label is the requested service and the container belongs to the requested stack (a manual stack: its `compose ps` lists it; a detected stack: its labels carry the stack's file list);
+1. the container's labels `com.dockyard.version-info.path` and `com.dockyard.version-info.format` (`json` or `properties`; without a format, a path ending in `.json` is json). The path must be absolute and named `git.properties`, `build-info.json` or `version.json`; any other path or format is ignored. Labels are read from the container on the server, never from the request, and only used when the container's service label is the requested service;
 2. the stack row's `version_info_json` (`{ "service": { "path", "format" } }`, edited in Settings).
 
 The poll sets `hasVersionInfo` with the same rule, from the labels it already has.
@@ -328,7 +337,7 @@ Uses a **WebSocket** connection (`ws://localhost:3001`). The backend runs:
 docker logs "container-name" --tail 200 --follow
 ```
 
-Each line is streamed to the browser in real time. Closing the panel closes the SSH exec channel and stops the stream.
+Each line is streamed to the browser in real time. Closing the panel closes the SSH exec channel and stops the stream. The stream holds one of the connection's 8 channel slots (see Load Dashboard) until it ends or the socket closes.
 
 ---
 
@@ -500,7 +509,7 @@ Authentication options (tried in order):
 | Table | Purpose |
 |---|---|
 | `servers` | One row per environment — host, SSH credentials, docker compose command |
-| `compose_stacks` | Compose stacks per server: registered by hand (`auto = 0`, one compose file), or inserted by the poll for a detected compose file list (`auto = 1`). Holds the display name, `version_info_json`, `hidden`, `position` and, for detected rows, the compose `project` (manual rows never use it). A Settings save matches entries to rows by id first, then entries without an id by normalised path, and updates them in place, so ids stay stable. It deletes only rows the form knew about: a manual row in `knownIds` left out of the save, or a row in `deletedIds`; a stack detected after the form was opened is never deleted. Two entries for one compose file are refused. Removing a detected stack (sent in `deletedIds`) deletes it only if the server's latest containers poll for that server, from the last two minutes, saw no containers for it, or if a manual entry of the same save takes its compose file (detected -> manual in one save); otherwise it is hidden instead, since it would be detected again. An entry without an id only matches a manual row by path. `last_error` holds the first line of a manual stack's last `compose ps` error |
+| `compose_stacks` | Compose stacks per server: registered by hand (`auto = 0`, one compose file), or inserted by the poll for a detected compose file list (`auto = 1`). Holds the display name, `version_info_json`, `hidden`, `position` and, for detected rows, the compose `project` (manual rows never use it). A Settings save matches entries to rows by id first, then entries without an id by normalised path, and updates them in place, so ids stay stable. It deletes only rows the form knew about: a manual row in `knownIds` left out of the save, or a row in `deletedIds`; a stack detected after the form was opened is never deleted. Refused with 400: two manual entries for one compose file, two detected rows for one (file list, project), and a manual entry (new, or a changed path) for the file of a detected stack, unless that detected stack is removed in the same save (`deletedIds`) to take it over. Refused with 409: an entry whose id no longer exists (a stale form), which is never inserted as a new row. Removing a detected stack (sent in `deletedIds`) deletes it only if the server's latest containers poll for that server, from the last two minutes, saw no containers for it, or if a manual entry of the same save takes its compose file (detected -> manual in one save); otherwise it is hidden instead, since it would be detected again. An entry without an id only matches a manual row by path. `last_error` holds the first line of a manual stack's last `compose ps` error |
 | `deploy_history` | Append-only log of every action (tag changes, restarts, etc.) |
 | `notifications` | Webhook / email targets, optional per-environment filtering |
 | `app_config` | GitLab token, AWS SG config, build project definitions |

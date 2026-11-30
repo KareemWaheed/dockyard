@@ -5,7 +5,7 @@ const db = require('../db');
 const { connect, exec } = require('../services/ssh');
 const { parseComposePs, parseBatchInspect } = require('../services/docker');
 const { groupContainers, syncDetectedStacks } = require('../services/stacks');
-const { recordOccupied } = require('../services/stack-presence');
+const { recordOccupied, clearOccupied } = require('../services/stack-presence');
 const { getNote } = require('../notes');
 const { decryptField } = require('../encryption');
 const { shellQuote } = require('../services/shell');
@@ -125,6 +125,8 @@ router.get('/:env/containers', async (req, res) => {
 
     res.json({ env, stacks, standalone });
   } catch (err) {
+    // Which stacks have containers is unknown now: Settings Remove hides instead of deleting.
+    clearOccupied(server.id);
     res.status(503).json({ error: err.message });
   }
 });

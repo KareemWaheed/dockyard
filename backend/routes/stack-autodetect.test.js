@@ -35,7 +35,7 @@ const INSPECT = {
   bbb: inspectItem('bbb', 'beta-web', labels(BETA, 'web')),
   ccc: inspectItem('ccc', 'app', labels(MULTI, 'app')),
   ddd: inspectItem('ddd', 'portainer', {}),
-  eee: inspectItem('eee', 'nginx', labels(INFRA, 'nginx', { 'com.docker.compose.project': 'letsencrypt-docker-compose' })),
+  eee: inspectItem('eee', 'nginx', labels(INFRA, 'nginx', { 'com.docker.compose.project': 'letsencrypt-docker-compose', 'com.dockyard.version-info.path': '/srv/version.json' })),
 };
 // what `compose ps` returns per manual compose file
 const PS = { [BETA]: [['beta-api', 'api'], ['beta-web', 'web']], [LATER]: [] };
@@ -72,7 +72,7 @@ require.cache[require.resolve('../services/ssh')] = {
         if (!item) throw new Error('No such object');
         return JSON.stringify(item.Config.Labels);
       }
-      if (cmd.includes(' exec -T ')) return cmd.includes('build-info.json') ? '{"version":"9.9.9"}' : 'git.tags=v1.2.3\n';
+      if (cmd.includes(' exec -T ')) return /.json'$/.test(cmd) ? '{"version":"9.9.9"}' : 'git.tags=v1.2.3\n';
       return '';
     },
     readFile: async () => { throw new Error('no files in this test'); },
@@ -144,6 +144,7 @@ server.listen(0, async () => {
     const broken = await json('/servers/stage/containers');
     assert.strictEqual(broken.status, 503);
     assert.match(broken.body.error, /^docker inspect output could not be read \(.+; 0 bytes\): permission denied while trying to connect/);
+    assert.strictEqual(require('../services/stack-presence').rowHasContainers(sid, autoRow.id), null, 'a failed poll leaves presence unknown');
 
     // a manual ps that could not open a channel is retried once
     mode.flakyPs = 1;
@@ -217,7 +218,7 @@ server.listen(0, async () => {
     assert.strictEqual(vApi.status, 200, JSON.stringify(vApi.body));
     assert.strictEqual(vApi.body.version, '9.9.9');
     assert.ok(calls.includes(`docker compose -f '${BETA}' ps --all --format json`), 'manual stack: membership from its ps');
-    assert.ok(calls.some((c) => c.endsWith("exec -T 'api' cat '/app/build-info.json'")), calls.join('\n'));
+    assert.ok(calls.includes(`docker compose -f '${BETA}' exec -T 'api' cat '/app/build-info.json'`), calls.join('\n'));
     const vWeb = await json('/containers/stage/beta-web/version-info', 'POST', { stackPath: BETA, serviceName: 'web' });
     assert.strictEqual(vWeb.body.version, '1.2.3');
     const vMismatch = await json('/containers/stage/beta-api/version-info', 'POST', { stackPath: BETA, serviceName: 'web' });
@@ -226,6 +227,16 @@ server.listen(0, async () => {
     assert.strictEqual(vOther.status, 404, "nor one of a container another stack's ps does not list");
     const vNone = await json('/containers/stage/app/version-info', 'POST', { stackPath: MULTI, serviceName: 'app' });
     assert.strictEqual(vNone.status, 404);
+    assert.match(vNone.body.error, /No version info configured/);
+    // not in the stack: refused before the stack setting is used either
+    const vOut = await json('/containers/stage/app/version-info', 'POST', { stackPath: BETA, serviceName: 'web' });
+    assert.strictEqual(vOut.status, 404);
+    assert.match(vOut.body.error, /app is not part of this stack/);
+    // a detected stack: every file and -p
+    calls.length = 0;
+    const vInfra = await json('/containers/stage/nginx/version-info', 'POST', { stackPath: INFRA, serviceName: 'nginx' });
+    assert.strictEqual(vInfra.status, 200, JSON.stringify(vInfra.body));
+    assert.ok(calls.includes(`docker compose -p 'letsencrypt-docker-compose' -f '${INFRA}' exec -T 'nginx' cat '/srv/version.json'`), calls.join('\n'));
 
     // ── Settings PUT ──
     const before = rows();
@@ -239,7 +250,7 @@ server.listen(0, async () => {
       stacks: [
         { id: autoRow.id, name: 'App (prod)', path: '/changed/should/be/ignored.yml', hidden: true, versionInfo: {} },
         { id: beta.id, name: 'Beta renamed', path: BETA, versionInfo: {} },
-        { name: 'New', path: '/srv/new/docker-compose.yml', versionInfo: {} },
+        { name: 'New', path: '/srv/manual-new/docker-compose.yml', versionInfo: {} },
         // no id but an existing path (normalised): the row is kept
         { name: 'Later 2', path: '/srv/later/./docker-compose.yml', versionInfo: {} },
         { id: infra.id, name: infra.name, path: infra.path, versionInfo: {} },
@@ -269,12 +280,32 @@ server.listen(0, async () => {
     assert.strictEqual(get(fresh), undefined, 'no containers: deleted');
     assert.strictEqual(get(infra.id).hidden, 1, 'still has containers: hidden instead');
 
-    // detected -> manual in one save: remove the detected row and add its file by hand
+    const asEntries = (list) => list.map((s) => ({ id: s.id, name: s.name, path: s.path, hidden: !!s.hidden, versionInfo: {} }));
+    // an id that no longer exists (stale form) is refused, not inserted as a new manual row
+    const staleSave = await json(`/settings/servers/${sid}`, 'PUT', serverBody({
+      knownIds: after.map((s) => s.id),
+      stacks: [...asEntries(after), { id: 999999, name: 'gone', path: MULTI, versionInfo: {} }],
+    }));
+    assert.strictEqual(staleSave.status, 409);
+    assert.deepStrictEqual(rows(), after, 'nothing saved');
+
+    // a manual entry for a detected stack's file without removing that stack: refused
+    const secondInfra = after.find((s) => s.path === INFRA && s.auto === 1 && s.id !== infra.id);
+    const collide = await json(`/settings/servers/${sid}`, 'PUT', serverBody({
+      knownIds: after.map((s) => s.id),
+      stacks: [...asEntries(after.filter((s) => s.id !== infra.id)), { name: 'Infra (manual)', path: INFRA, versionInfo: {} }],
+      deletedIds: [infra.id], // but not the second project's row for the same file
+    }));
+    assert.strictEqual(collide.status, 400, JSON.stringify(collide.body));
+    assert.match(collide.body.error, /is the detected stack "infra \(infra\)"; remove it in the same save/);
+    assert.deepStrictEqual(rows(), after, 'nothing saved');
+
+    // detected -> manual in one save: remove the detected rows and add their file by hand
     const put2c = await json(`/settings/servers/${sid}`, 'PUT', serverBody({
       knownIds: after.map((s) => s.id),
-      stacks: [...after.filter((s) => s.id !== infra.id).map((s) => ({ id: s.id, name: s.name, path: s.path, hidden: !!s.hidden, versionInfo: {} })),
+      stacks: [...asEntries(after.filter((s) => s.id !== infra.id && s.id !== secondInfra.id)),
         { name: 'Infra (manual)', path: INFRA, versionInfo: {} }],
-      deletedIds: [infra.id],
+      deletedIds: [infra.id, secondInfra.id],
     }));
     assert.strictEqual(put2c.status, 200, JSON.stringify(put2c.body));
     after = rows();
@@ -318,7 +349,7 @@ ${calls.join('\n')}`);
     const put3 = await json(`/settings/servers/${sid}`, 'PUT', serverBody({
       knownIds: after.map((s) => s.id),
       stacks: [
-        { name: 'Takes the old path', path: '/srv/new/docker-compose.yml', versionInfo: {} },
+        { name: 'Takes the old path', path: '/srv/manual-new/docker-compose.yml', versionInfo: {} },
         { id: newRow.id, name: 'New moved', path: '/srv/moved/docker-compose.yml', versionInfo: {} },
         ...after.filter((s) => s.id !== newRow.id).map((s) => ({ id: s.id, name: s.name, path: s.path, hidden: !!s.hidden, versionInfo: {} })),
       ],

@@ -71,4 +71,21 @@ describe('detected stacks', { timeout: 20000 }, () => {
     const el = await screen.findByText("Couldn't list this stack: Command failed (exit 1): no such file");
     expect(el).toHaveAttribute("title", "Command failed (exit 1): no such file\nmore detail");
   });
+
+  it('shows two detected stacks of one compose file (two projects) separately', async () => {
+    api.fetchContainers.mockResolvedValue({
+      stacks: [
+        { id: 7, name: 'infra', path: '/s/infra/dc.yml', project: 'le', auto: true, containers: [c('nginx', '/s/infra/dc.yml', 'infra')] },
+        { id: 8, name: 'infra (infra)', path: '/s/infra/dc.yml', project: 'infra', auto: true, containers: [c('nginx2', '/s/infra/dc.yml', 'infra (infra)')] },
+      ],
+      standalone: [],
+    });
+    const errors = vi.spyOn(console, 'error');
+    renderApp('/env/stage');
+    expect(await screen.findByRole('button', { name: 'Add service to infra' })).toBeInTheDocument();
+    expect(errors.mock.calls.some((args) => String(args[0]).includes('same key'))).toBe(false);
+    errors.mockRestore();
+    expect(screen.getByRole('button', { name: 'Add service to infra (infra)' })).toBeInTheDocument();
+    expect(screen.getByText('nginx2')).toBeInTheDocument();
+  });
 });

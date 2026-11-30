@@ -95,8 +95,8 @@ function importConfig(db, payload) {
       for (const st of stacks || []) {
         // Older backups have only name and path.
         db.prepare(
-          "INSERT INTO compose_stacks (server_id, name, path, version_info_json, auto, hidden, position) VALUES (?, ?, ?, ?, ?, ?, ?)"
-        ).run(sid, st.name, st.path, st.version_info_json || "{}", st.auto ? 1 : 0, st.hidden ? 1 : 0, st.position ?? null);
+          "INSERT INTO compose_stacks (server_id, name, path, version_info_json, auto, hidden, position, project, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ).run(sid, st.name, st.path, st.version_info_json || "{}", st.auto ? 1 : 0, st.hidden ? 1 : 0, st.position ?? null, st.project ?? null, st.last_error ?? null);
       }
     }
 
