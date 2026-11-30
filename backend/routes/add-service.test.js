@@ -192,6 +192,21 @@ server.listen(0, async () => {
     assert.ok(!calls.exec.some((c) => c.startsWith('chmod')));
     calls.symlinks = [];
 
+    // another configured compose file in the same directory shares the .env: it is read and checked too
+    const ADMIN = '/srv/app/docker-compose.admin.yml';
+    db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Admin', ?)").run(sid, ADMIN);
+    db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Elsewhere', '/srv/other/docker-compose.yml')").run(sid);
+    const beforeSiblings = files[STACK];
+    res = await post(port, { name: 'adm', image: 'reg/adm', tag: '1', dryRun: true });
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /Cannot read \/srv\/app\/docker-compose\.admin\.yml, which shares this stack's \.env, so nothing was written/);
+    files[ADMIN] = 'services:\n  admin:\n    image: reg/admin:${TAG_ADM}\n';
+    res = await post(port, { name: 'adm', image: 'reg/adm', tag: '1' });
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /TAG_ADM is already used by service admin of \/srv\/app\/docker-compose\.admin\.yml/);
+    assert.strictEqual(files[STACK], beforeSiblings, 'nothing written');
+    res = await post(port, { name: 'adm', image: 'reg/adm:1' });
+    assert.strictEqual(res.status, 200, 'nothing for .env: siblings are not read');
 
     // invalid Traefik input is refused before anything is read
     calls.exec.length = 0;

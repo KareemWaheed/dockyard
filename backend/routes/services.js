@@ -18,6 +18,13 @@ function findStack(server, stackRef) {
   return stacks[parseInt(stackRef)];
 }
 
+// The other configured compose files in the same directory: they read the same .env.
+function sameDirStacks(server, stack) {
+  const dir = path.dirname(path.normalize(stack.path));
+  return db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id)
+    .filter((s) => s.id !== stack.id && path.dirname(path.normalize(s.path)) === dir);
+}
+
 // Secrets must not land in a .env other users can read. Returns null when the existing .env
 // is already private (no group/other bits), else its current mode (e.g. '644'); with
 // `fix`, also runs chmod 600 and throws if that fails (nothing has been written yet).
@@ -78,8 +85,19 @@ router.post('/:env/:stackIdx', async (req, res) => {
     // Reads both files and plans the change; the .env is only read when something goes in it.
     const plan = async () => {
       const composeContent = await readFile(conn, stack.path);
-      const envContent = needsEnvFile(def) ? await readOptionalFile({ exec, readFile }, conn, envPath) : null;
-      return { composeContent, envContent, ...planAddService(composeContent, envContent, def) };
+      if (!needsEnvFile(def)) return { composeContent, envContent: null, ...planAddService(composeContent, null, def) };
+      const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
+      // Every compose file of this directory reads the .env: an unreadable one is not guessed at.
+      const siblings = [];
+      for (const s of sameDirStacks(server, stack)) {
+        try {
+          siblings.push({ path: s.path, content: await readFile(conn, s.path) });
+        } catch (err) {
+          throw new Error(`Cannot read ${s.path}, which shares this stack's .env, so nothing was written: ${err.message}`);
+        }
+      }
+      const composeDir = path.dirname(path.normalize(stack.path));
+      return { composeContent, envContent, ...planAddService(composeContent, envContent, def, { composeDir, siblings }) };
     };
     // An existing .env that gets a secret is made private (600) first; a new one is created 600.
     const tightens = (p) => p.env !== null && p.envContent !== null && p.envLines.some((l) => l.secret && !l.reused);
