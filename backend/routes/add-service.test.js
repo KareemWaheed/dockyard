@@ -28,8 +28,9 @@ require.cache[require.resolve('../services/ssh')] = {
       if (rm) delete files[rm[1]];
       const touch = /^touch '(.+?)' && chmod '600' /.exec(cmd);
       if (touch) { files[touch[1]] = ''; calls.modes[touch[1]] = '600'; }
-      const stat = /^stat -c %a '(.+)'$/.exec(cmd);
-      if (stat) return `${calls.modes[stat[1]] || '600'}\n`;
+      // A symlinked .env: plain stat reports the link (777); -L reports the target, which chmod changes.
+      const stat = /^stat (-L )?-c %a '(.+)'$/.exec(cmd);
+      if (stat) return `${!stat[1] && calls.symlinks?.includes(stat[2]) ? '777' : calls.modes[stat[2]] || '600'}\n`;
       const chmod = /^chmod 600 '(.+)'$/.exec(cmd);
       if (chmod) { if (calls.chmodFails) throw new Error('Command failed (exit 1): chmod: Operation not permitted'); calls.modes[chmod[1]] = '600'; }
       return '';
@@ -182,6 +183,15 @@ server.listen(0, async () => {
     res = await post(port, { ...secretSvc, name: 'pay2' });
     assert.deepStrictEqual(await res.json(), { ok: true });
     assert.ok(!calls.exec.some((c) => c.startsWith('chmod')));
+    // a symlinked .env whose target is already 600: judged by the target (stat -L), so no chmod
+    calls.symlinks = [ENV];
+    calls.exec.length = 0;
+    res = await post(port, { ...secretSvc, name: 'pay3' });
+    assert.deepStrictEqual(await res.json(), { ok: true }, 'the link itself (777) is not what counts');
+    assert.ok(calls.exec.includes(`stat -L -c %a '${ENV}'`));
+    assert.ok(!calls.exec.some((c) => c.startsWith('chmod')));
+    calls.symlinks = [];
+
 
     // invalid Traefik input is refused before anything is read
     calls.exec.length = 0;

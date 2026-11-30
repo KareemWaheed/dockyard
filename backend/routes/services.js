@@ -25,7 +25,7 @@ async function privateEnvMode(conn, envPath, fix) {
   const quoted = shellQuote(envPath);
   let mode;
   try {
-    mode = (await exec(conn, `stat -c %a ${quoted}`)).trim();
+    mode = (await exec(conn, `stat -L -c %a ${quoted}`)).trim(); // -L: the file a symlink points at, which chmod changes
   } catch (err) {
     throw new Error(`Cannot check the permissions of ${envPath}, so no secret was written: ${err.message}`);
   }
