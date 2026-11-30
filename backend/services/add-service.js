@@ -2,6 +2,7 @@ const {
   insertService, parseComposeDoc, composeToJS, labelsToObject,
   escapeComposeDollars, envFileValue, updateEnvVar, envAssignmentRe, varRefNames,
 } = require('./compose');
+const path = require('path').posix;
 const { isValidName } = require('./shell');
 
 // Add Service: plans the new service block and the .env lines it needs, without writing
@@ -142,37 +143,81 @@ function strings(value, out = []) {
   return out;
 }
 
+// Names Compose fills from the environment / .env: `- VAR` in a list, `VAR:` with no value in a map.
+function bareNames(collection) {
+  if (Array.isArray(collection)) return collection.filter((e) => typeof e === 'string' && !e.includes('=')).map((e) => e.trim());
+  if (collection && typeof collection === 'object') return Object.entries(collection).filter(([, v]) => v == null).map(([k]) => k);
+  return [];
+}
+
+// The compose files that share the stack's .env: the stack's own (first) and every other one
+// in the same directory, as { path, content }, parsed once.
+function parseFiles(files) {
+  return files.map((f) => ({ ...f, doc: composeToJS(parseComposeDoc(f.content)) || {} }));
+}
+function servicesOf(file) {
+  const services = file.doc.services;
+  return services && typeof services === 'object' ? Object.entries(services) : [];
+}
+function who(file, svcName, own) {
+  return own ? `service ${svcName}` : `service ${svcName} of ${file.path}`;
+}
+
 // The variables the stack already reads, and who reads them: `${VAR}`, `${VAR:-x}`, `$VAR`...
-// anywhere in a service, plus bare `- VAR` / `VAR:` environment entries (filled from .env).
+// anywhere, plus bare environment and build.args entries (filled from .env).
 // Map of name -> ['service web', ...].
-function referencedVars(composeContent) {
-  const doc = composeToJS(parseComposeDoc(composeContent)) || {};
+function referencedVars(files) {
   const found = new Map();
-  const add = (varName, who) => {
+  const add = (varName, reader) => {
     const list = found.get(varName) || [];
-    if (!list.includes(who)) list.push(who);
+    if (!list.includes(reader)) list.push(reader);
     found.set(varName, list);
   };
-  for (const [section, value] of Object.entries(doc)) {
-    const entries = section === 'services' && value && typeof value === 'object' ? Object.entries(value) : [[null, value]];
-    for (const [svcName, svc] of entries) {
-      const who = svcName === null ? `the ${section} section` : `service ${svcName}`;
-      for (const s of strings(svc)) varRefNames(s).forEach((n) => add(n, who));
-      const env = svcName === null ? null : svc?.environment;
-      if (Array.isArray(env)) env.filter((e) => typeof e === 'string' && !e.includes('=')).forEach((e) => add(e.trim(), who));
-      else if (env && typeof env === 'object') Object.entries(env).filter(([, v]) => v == null).forEach(([k]) => add(k, who));
+  files.forEach((file, i) => {
+    for (const [section, value] of Object.entries(file.doc)) {
+      const entries = section === 'services' && value && typeof value === 'object' ? Object.entries(value) : [[null, value]];
+      for (const [svcName, svc] of entries) {
+        const reader = svcName === null ? `the ${section} section${i ? ` of ${file.path}` : ''}` : who(file, svcName, i === 0);
+        for (const str of strings(svc)) varRefNames(str).forEach((n) => add(n, reader));
+        if (svcName === null || !svc || typeof svc !== 'object') continue;
+        bareNames(svc.environment).forEach((n) => add(n, reader));
+        if (svc.build && typeof svc.build === 'object') bareNames(svc.build.args).forEach((n) => add(n, reader));
+      }
     }
-  }
+  });
   return found;
 }
 
-// `my-app`, `my_app` and `MY.APP` would all name TAG_MY_APP and MY_APP_<KEY>.
-function refuseVarPartClash(services, name) {
-  if (!services || typeof services !== 'object') return;
-  const clash = Object.keys(services).find((other) => other !== name && varPart(other) === varPart(name));
-  if (clash) {
-    throw new Error(`Service ${name} would use the same .env variable names as service ${clash} (${varPart(name)}_...); choose another name`);
-  }
+// Services that load the stack's .env whole through env_file (string, list, or { path }).
+function envFileUsers(files, composeDir) {
+  const stackEnv = path.join(composeDir, '.env');
+  const users = [];
+  files.forEach((file, i) => {
+    for (const [svcName, svc] of servicesOf(file)) {
+      const ef = svc && svc.env_file;
+      const list = Array.isArray(ef) ? ef : ef == null ? [] : [ef];
+      const paths = list.map((e) => (e && typeof e === 'object' ? e.path : e)).filter((e) => typeof e === 'string');
+      if (paths.some((p) => path.resolve(composeDir, p) === stackEnv)) users.push(who(file, svcName, i === 0));
+    }
+  });
+  return users;
+}
+
+// The .env names a service owns: TAG_<P> and <P>_<anything>. Two services must not be able
+// to produce the same name: `my-app` / `my_app` / `MY.APP` share a prefix, `my` + key
+// APP_PASSWORD gives MY_APP_PASSWORD like `my-app` + PASSWORD, and a service named `tag`
+// owns TAG_<anything>.
+function namespacesOverlap(a, b) {
+  return a === b || a.startsWith(`${b}_`) || b.startsWith(`${a}_`) || `TAG_${a}`.startsWith(`${b}_`) || `TAG_${b}`.startsWith(`${a}_`);
+}
+function refuseVarPartClash(files, name) {
+  const mine = varPart(name);
+  files.forEach((file, i) => {
+    for (const [other] of servicesOf(file)) {
+      if ((i === 0 && other === name) || !namespacesOverlap(mine, varPart(other))) continue;
+      throw new Error(`Service ${name} could use the same .env variable names as ${who(file, other, i === 0)} (${mine}_... and ${varPart(other)}_...); choose another name`);
+    }
+  });
 }
 
 // The text after `NAME=` on the last line that sets it (what Compose uses), or null.
@@ -191,9 +236,11 @@ function sameEnvText(raw, value, text) {
 
 // Plans adding `def` (already validated) to the stack.
 // envContent: the stack's .env text, or null when it does not exist (only read when needed).
+// opts.composeDir: the stack's directory (where its .env is); opts.siblings: the other compose
+// files in that directory ([{ path, content }]), which read the same .env.
 // Returns { compose, env, block, envLines }: env is null when the .env is not changed;
 // envLines are the .env lines for the preview, secret values masked.
-function planAddService(composeContent, envContent, def) {
+function planAddService(composeContent, envContent, def, { composeDir = '/stack', siblings = [] } = {}) {
   const { name } = def;
   const vars = []; // { name, value, secret }
   let image = def.image;
@@ -224,9 +271,10 @@ function planAddService(composeContent, envContent, def) {
   if (environment.length) service.environment = environment;
 
   const compose = insertService(composeContent, name, service);
-  const existing = composeToJS(parseComposeDoc(composeContent))?.services;
-  refuseVarPartClash(existing, name);
-  const referenced = referencedVars(composeContent);
+  const files = parseFiles([{ path: 'this stack', content: composeContent }, ...siblings]);
+  if (vars.length) refuseVarPartClash(files, name);
+  const referenced = referencedVars(files);
+  const loaders = envFileUsers(files, composeDir);
 
   // .env: variables are only ever added, and never ones the stack already uses, so this
   // never changes what another service reads. Only a TAG_ variable that nothing references
@@ -250,6 +298,10 @@ function planAddService(composeContent, envContent, def) {
         : `${v.name} is already set in .env to a different value; nothing was written. Rename the service or remove ${v.name} from .env by hand`);
     }
     if (!reused) {
+      // env_file hands every .env variable to that service as container environment.
+      if (loaders.length) {
+        throw new Error(`${loaders.join(', ')} ${loaders.length > 1 ? 'load' : 'loads'} .env through env_file, so a new .env variable (${v.name}) would reach ${loaders.length > 1 ? 'them' : 'it'} too; nothing was written. Keep the values inline, or point that env_file at another file`);
+      }
       env = updateEnvVar(env, v.name, v.value);
       envChanged = true;
     }
