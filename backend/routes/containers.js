@@ -13,6 +13,7 @@ const { shellQuote, isValidName } = require('../services/shell');
 const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const { readOptionalFile, applyComposeChange } = require('../services/compose-apply');
 const { rejectDisabledEnv } = require('../services/server-enabled');
+const { withStackLock, stackLockKey } = require('../services/stack-lock');
 
 router.param('env', rejectDisabledEnv);
 
@@ -178,12 +179,14 @@ router.post('/:env/:containerName/toggle-managed', async (req, res) => {
       return res.status(403).json({ error: 'Invalid managed password' });
     }
 
-    const composeContent = await readFile(conn, stackPath);
-    const updatedCompose = setManagedLabelInCompose(composeContent, serviceName, !!enabled);
-    await applyComposeChange({ conn, exec, readFile, writeFile }, {
-      dc, stackPath,
-      files: [{ path: stackPath, previous: composeContent, next: updatedCompose }],
-      upArgs: shellQuote(serviceName),
+    await withStackLock(stackLockKey(env, stackPath), async () => {
+      const composeContent = await readFile(conn, stackPath);
+      const updatedCompose = setManagedLabelInCompose(composeContent, serviceName, !!enabled);
+      await applyComposeChange({ conn, exec, readFile, writeFile }, {
+        dc, stackPath,
+        files: [{ path: stackPath, previous: composeContent, next: updatedCompose }],
+        upArgs: shellQuote(serviceName),
+      });
     });
 
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action, success: true, durationMs: Date.now() - startTime, noteSnapshot });
@@ -209,27 +212,29 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
   const noteSnapshot = getNote(env, containerName);
   try {
     const conn = await connect(env, serverCfg);
-    const composeContent = await readFile(conn, stackPath);
-    const composeDoc = require('js-yaml').load(composeContent);
-    const imageLine = composeDoc.services?.[serviceName]?.image || '';
-    const mode = detectMode(imageLine);
-
     let oldTag = null;
-    let file;
-    if (mode === 'env') {
-      const varName = extractTagVarName(imageLine);
-      const envPath = path.join(path.dirname(stackPath), '.env');
-      const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
-      oldTag = ((envContent ?? '').match(new RegExp(`^${escapeRegExp(varName)}=(.+)$`, 'm')) || [])[1]?.trimEnd() ?? null;
-      file = { path: envPath, previous: envContent, next: updateEnvVar(envContent ?? '', varName, newTag) };
-    } else {
-      const colonIdx = literalTagColon(imageLine);
-      oldTag = colonIdx !== -1 ? imageLine.slice(colonIdx + 1) : null;
-      file = { path: stackPath, previous: composeContent, next: updateImageInCompose(composeContent, serviceName, newTag) };
-    }
-    await applyComposeChange({ conn, exec, readFile, writeFile }, {
-      dc, stackPath, files: [file],
-      upArgs: `--pull always --force-recreate ${shellQuote(serviceName)}`,
+    await withStackLock(stackLockKey(env, stackPath), async () => {
+      const composeContent = await readFile(conn, stackPath);
+      const composeDoc = require('js-yaml').load(composeContent);
+      const imageLine = composeDoc.services?.[serviceName]?.image || '';
+      const mode = detectMode(imageLine);
+
+      let file;
+      if (mode === 'env') {
+        const varName = extractTagVarName(imageLine);
+        const envPath = path.join(path.dirname(stackPath), '.env');
+        const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
+        oldTag = ((envContent ?? '').match(new RegExp(`^${escapeRegExp(varName)}=(.+)$`, 'm')) || [])[1]?.trimEnd() ?? null;
+        file = { path: envPath, previous: envContent, next: updateEnvVar(envContent ?? '', varName, newTag) };
+      } else {
+        const colonIdx = literalTagColon(imageLine);
+        oldTag = colonIdx !== -1 ? imageLine.slice(colonIdx + 1) : null;
+        file = { path: stackPath, previous: composeContent, next: updateImageInCompose(composeContent, serviceName, newTag) };
+      }
+      await applyComposeChange({ conn, exec, readFile, writeFile }, {
+        dc, stackPath, files: [file],
+        upArgs: `--pull always --force-recreate ${shellQuote(serviceName)}`,
+      });
     });
     if (note !== undefined) setNote(env, containerName, note);
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'update-tag', oldTag, newTag, success: true, durationMs: Date.now() - startTime, noteSnapshot });
@@ -260,14 +265,16 @@ router.post('/:env/:containerName/update-env', async (req, res) => {
   const noteSnapshot = getNote(env, containerName);
   try {
     const conn = await connect(env, serverCfg);
-    const composeContent = await readFile(conn, stackPath);
-    const envPath = path.join(path.dirname(stackPath), '.env');
-    const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
-    const out = applyEnvChanges(composeContent, envContent ?? '', serviceName, changes);
-    const files = [];
-    if (out.env !== null) files.push({ path: envPath, previous: envContent, next: out.env });
-    if (out.compose !== null) files.push({ path: stackPath, previous: composeContent, next: out.compose });
-    await applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, files, upArgs: shellQuote(serviceName) });
+    await withStackLock(stackLockKey(env, stackPath), async () => {
+      const composeContent = await readFile(conn, stackPath);
+      const envPath = path.join(path.dirname(stackPath), '.env');
+      const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);
+      const out = applyEnvChanges(composeContent, envContent ?? '', serviceName, changes);
+      const files = [];
+      if (out.env !== null) files.push({ path: envPath, previous: envContent, next: out.env });
+      if (out.compose !== null) files.push({ path: stackPath, previous: composeContent, next: out.compose });
+      await applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, files, upArgs: shellQuote(serviceName) });
+    });
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'update-env', success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'update-env', durationMs: Date.now() - startTime, success: true }).catch(() => {});
     res.json({ ok: true });

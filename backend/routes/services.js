@@ -7,6 +7,7 @@ const { shellQuote, isValidName } = require('../services/shell');
 const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const { applyComposeChange } = require('../services/compose-apply');
 const { rejectDisabledEnv } = require('../services/server-enabled');
+const { withStackLock, stackLockKey } = require('../services/stack-lock');
 
 router.param('env', rejectDisabledEnv);
 
@@ -40,12 +41,14 @@ router.post('/:env/:stackIdx', async (req, res) => {
   if (!dc) return res.status(400).json({ error: INVALID_COMPOSE_CMD });
   try {
     const conn = await connect(env, serverCfg);
-    const composeContent = await readFile(conn, stack.path);
-    const updated = appendService(composeContent, { name, image, ports, environment, restart });
-    await applyComposeChange({ conn, exec, readFile, writeFile }, {
-      dc, stackPath: stack.path,
-      files: [{ path: stack.path, previous: composeContent, next: updated }],
-      upArgs: shellQuote(name),
+    await withStackLock(stackLockKey(env, stack.path), async () => {
+      const composeContent = await readFile(conn, stack.path);
+      const updated = appendService(composeContent, { name, image, ports, environment, restart });
+      await applyComposeChange({ conn, exec, readFile, writeFile }, {
+        dc, stackPath: stack.path,
+        files: [{ path: stack.path, previous: composeContent, next: updated }],
+        upArgs: shellQuote(name),
+      });
     });
     res.json({ ok: true });
   } catch (err) {

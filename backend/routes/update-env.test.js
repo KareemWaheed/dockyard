@@ -10,7 +10,7 @@ process.env.CONFIG_PATH = path.join(tmp, 'missing.json');
 process.env.NOTES_PATH = path.join(tmp, 'notes.json');
 
 // Stub SSH before the route module loads it.
-const calls = { exec: [], writes: [], failOn: null };
+const calls = { exec: [], writes: [], failOn: null, events: [], upDelayMs: 0 };
 const files = {
   '/srv/app/docker-compose.yml': 'services:\n  web:\n    image: app:1\n    environment:\n      - A=1\n      - B=${B}\n',
   '/srv/app/.env': 'B=old\n',
@@ -23,9 +23,14 @@ require.cache[require.resolve('../services/ssh')] = {
       const probe = /^test -e '(.+)'$/.exec(cmd); // readOptionalFile: exit 1 when missing
       if (probe) { if (probe[1] in files) return ''; throw Object.assign(new Error('Command failed (exit 1): '), { exitCode: 1 }); }
       if (calls.failOn && cmd.includes(calls.failOn)) throw new Error(`Command failed (exit 1): ${calls.failOn.trim()} broke`);
+      if (cmd.includes(' up -d ')) {
+        calls.events.push('up start');
+        await new Promise((r) => setTimeout(r, calls.upDelayMs));
+        calls.events.push('up end');
+      }
       return '';
     },
-    readFile: async (_c, p) => { if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
+    readFile: async (_c, p) => { calls.events.push(`read ${p}`); if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
     writeFile: async (_c, p, content) => { calls.writes.push(p); files[p] = content; },
   },
 };
@@ -86,6 +91,23 @@ server.listen(0, async () => {
       assert.strictEqual(files['/srv/app/.env'], before['/srv/app/.env'], `${failOn}: .env restored`);
       assert.strictEqual(calls.exec.filter((c) => c.includes(' up -d ')).length, failOn === 'config -q' ? 0 : 1, `${failOn}: up runs only after a passing check`);
     }
+    // Two overlapping requests on one stack run one after the other: the second reads the
+    // files only after the first one's up finished, so neither edit is lost.
+    calls.events.length = 0; calls.upDelayMs = 50;
+    const [r1, r2] = await Promise.all([
+      post(port, { ...base, changes: [{ key: 'A', value: 'first' }] }),
+      post(port, { ...base, changes: [{ key: 'C', value: 'second' }] }),
+    ]);
+    calls.upDelayMs = 0;
+    assert.strictEqual(r1.status, 200, await r1.text());
+    assert.strictEqual(r2.status, 200, await r2.text());
+    const firstUpEnd = calls.events.indexOf('up end');
+    const reads = calls.events.map((e, i) => [e, i]).filter(([e]) => e === 'read /srv/app/docker-compose.yml').map(([, i]) => i);
+    assert.strictEqual(reads.length, 2);
+    assert.ok(reads[0] < firstUpEnd && reads[1] > firstUpEnd, `second request read the stack only after the first up: ${calls.events.join(', ')}`);
+    assert.match(files['/srv/app/docker-compose.yml'], /- A=first/, 'first edit kept');
+    assert.match(files['/srv/app/docker-compose.yml'], /- C=second/, 'second edit applied on top');
+
     console.log('update-env route tests passed');
   } catch (err) {
     console.error(err);
