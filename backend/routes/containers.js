@@ -2,7 +2,7 @@ const router = require('express').Router();
 const db = require('../db');
 const { connect, exec, readFile, writeFile } = require('../services/ssh');
 const { detectMode, getServiceImage, assertImageTagEditable, extractTagVarName, literalTagColon, updateImageInCompose, updateEnvVar, readEnvVar, addEnvVarToCompose, setManagedLabelInCompose, validateEnvChanges, applyEnvChanges } = require('../services/compose');
-const { parseVersionInfo } = require('../services/docker');
+const { parseVersionInfo, parseComposePs } = require('../services/docker');
 const { setNote } = require('../notes');
 const { getNote } = require('../notes');
 const { writeHistory } = require('../services/history');
@@ -14,7 +14,7 @@ const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const { readOptionalFile, applyComposeChange } = require('../services/compose-apply');
 const { rejectDisabledEnv } = require('../services/server-enabled');
 const { withStackLock, stackLockKey } = require('../services/stack-lock');
-const { composeArgs, isMultiFile, rowFiles, resolveVersionInfo, parseVersionInfoJson, containerInStack, LABELS } = require('../services/stacks');
+const { composeArgs, composeProject, isMultiFile, rowFiles, resolveVersionInfo, parseVersionInfoJson, labelsMatchDetectedRow, LABELS } = require('../services/stacks');
 
 router.param('env', rejectDisabledEnv);
 
@@ -192,7 +192,7 @@ router.post('/:env/:containerName/toggle-managed', async (req, res) => {
       const composeContent = await readFile(conn, stackPath);
       const updatedCompose = setManagedLabelInCompose(composeContent, serviceName, !!enabled);
       await applyComposeChange({ conn, exec, readFile, writeFile }, {
-        dc, stackPath, project: res.locals.stack.project,
+        dc, stackPath, project: composeProject(res.locals.stack),
         files: [{ path: stackPath, previous: composeContent, next: updatedCompose }],
         upArgs: shellQuote(serviceName),
       });
@@ -241,7 +241,7 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
         file = { path: stackPath, previous: composeContent, next: updateImageInCompose(composeContent, serviceName, newTag) };
       }
       await applyComposeChange({ conn, exec, readFile, writeFile }, {
-        dc, stackPath, project: res.locals.stack.project, files: [file],
+        dc, stackPath, project: composeProject(res.locals.stack), files: [file],
         upArgs: `--pull always --force-recreate ${shellQuote(serviceName)}`,
       });
     });
@@ -282,7 +282,7 @@ router.post('/:env/:containerName/update-env', async (req, res) => {
       const files = [];
       if (out.env !== null) files.push({ path: envPath, previous: envContent, next: out.env });
       if (out.compose !== null) files.push({ path: stackPath, previous: composeContent, next: out.compose });
-      await applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, project: res.locals.stack.project, files, upArgs: shellQuote(serviceName) });
+      await applyComposeChange({ conn, exec, readFile, writeFile }, { dc, stackPath, project: composeProject(res.locals.stack), files, upArgs: shellQuote(serviceName) });
     });
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'update-env', success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'update-env', durationMs: Date.now() - startTime, success: true }).catch(() => {});
@@ -300,6 +300,16 @@ router.post('/:env/:containerName/note', async (req, res) => {
   setNote(env, containerName, note);
   res.json({ ok: true });
 });
+
+async function inStack(conn, dc, stack, containerName, labels) {
+  if (stack.auto) return labelsMatchDetectedRow(labels, stack);
+  try {
+    const listed = parseComposePs(await exec(conn, `${dc} ${composeArgs(stack)} ps --all --format json`));
+    return listed.some((c) => c.name === containerName);
+  } catch {
+    return false;
+  }
+}
 
 // Fetched on demand (badge click), not on every container-list poll — see
 // note in routes/servers.js on why this isn't baked into GET /containers.
@@ -321,8 +331,10 @@ router.post('/:env/:containerName/version-info', async (req, res) => {
     try {
       labels = JSON.parse(await exec(conn, `docker inspect --format '{{json .Config.Labels}}' ${shellQuote(containerName)}`)) || {};
     } catch {}
-    // Only a container of this stack and service may say where its build info is.
-    if (labels[LABELS.service] !== serviceName || !containerInStack(labels, stack)) labels = {};
+    // Only a container of this stack and service may say where its build info is: for a manual
+    // stack one its `compose ps` lists, for a detected stack one carrying its file list.
+    if (labels[LABELS.service] !== serviceName) labels = {};
+    else if (labels[LABELS.versionInfoPath] && !(await inStack(conn, dc, stack, containerName, labels))) labels = {};
     const vi = resolveVersionInfo(labels, serviceName, parseVersionInfoJson(stack));
     if (!vi) return res.status(404).json({ error: 'No version info configured for this service' });
     const raw = await exec(conn, `${dc} ${composeArgs(res.locals.stack)} exec -T ${shellQuote(serviceName)} cat ${shellQuote(vi.path)}`);

@@ -8,7 +8,7 @@ const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const { applyComposeChange } = require('../services/compose-apply');
 const { rejectDisabledEnv } = require('../services/server-enabled');
 const { withStackLock, stackLockKey } = require('../services/stack-lock');
-const { resolveStackRef, isMultiFile, rowFiles } = require('../services/stacks');
+const { resolveStackRef, isMultiFile, rowFiles, composeProject } = require('../services/stacks');
 
 router.param('env', rejectDisabledEnv);
 
@@ -46,7 +46,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
       const composeContent = await readFile(conn, stack.path);
       const updated = appendService(composeContent, { name, image, ports, environment, restart });
       await applyComposeChange({ conn, exec, readFile, writeFile }, {
-        dc, stackPath: stack.path, project: stack.project,
+        dc, stackPath: stack.path, project: composeProject(stack),
         files: [{ path: stack.path, previous: composeContent, next: updated }],
         upArgs: shellQuote(name),
       });
