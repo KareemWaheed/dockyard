@@ -35,6 +35,8 @@ const c = (name, files, extra = {}) => ({
 const row = (id, p, over = {}) => ({ id, server_id: 1, name: over.name || defaultStackName(p), path: p, version_info_json: '{}', auto: 0, hidden: 0, position: null, project: null, ...over });
 // what `compose ps` returned for a manual row
 const ps = (...names) => ({ list: names.map((n) => (typeof n === 'string' ? { name: n, serviceName: n, status: 'running', image: '' } : n)) });
+const failed = (exitCode = 14) => ({ error: 'Command failed (exit 14): open docker-compose.yml: no such file or directory', exitCode });
+const summary = (stacks) => stacks.map((s) => [s.name, s.containers.map((x) => x.name)]);
 
 // ── helpers ───────────────────────────────────────────────────────────────
 assert.strictEqual(defaultStackName('/home/ec2-user/stacks/beta/docker-compose.yml'), 'beta');
@@ -83,6 +85,17 @@ const containers = [
   assert.deepStrictEqual(standalone.map((x) => x.name), ['portainer']);
   assert.strictEqual(standalone[0].standalone, true);
 }
+// one file list run as two projects: two stacks
+{
+  const live = [c('a1', BETA, { project: 'beta' }), c('b1', BETA, { project: 'beta2' })];
+  const { stacks } = groupContainers(live, []);
+  assert.deepStrictEqual(summary(stacks), [['beta (beta)', ['a1']], ['beta (beta2)', ['b1']]]);
+  // with rows: each project goes to its own row, and -p stays that row's project
+  const rows = [row(1, BETA, { auto: 1, project: 'beta' }), row(2, BETA, { auto: 1, project: 'beta2', name: 'beta (beta2)' })];
+  const { stacks: s2 } = groupContainers(live, rows);
+  assert.deepStrictEqual(s2.map((s) => [s.id, s.containers.map((x) => x.name), s.project]), [[1, ['a1'], 'beta'], [2, ['b1'], 'beta2']]);
+  assert.strictEqual(s2[1].containers[0].stackId, 2);
+}
 
 // ── manual rows: membership is their compose ps ──────────────────────────
 {
@@ -103,9 +116,15 @@ const containers = [
     c('admin', '/srv/app/docker-compose.admin.yml', { project: 'app' }),
   ];
   const rows = [row(1, '/srv/app/docker-compose.yml', { name: 'App' })];
-  const manual = new Map([[1, ps('web')]]);
-  const { stacks } = groupContainers(live, rows, { manual });
-  assert.deepStrictEqual(stacks.map((s) => [s.name, s.containers.map((x) => x.name)]), [['App', ['web']], ['app', ['admin']]]);
+  const { stacks } = groupContainers(live, rows, { manual: new Map([[1, ps('web')]]) });
+  assert.deepStrictEqual(summary(stacks), [['App', ['web']], ['app', ['admin']]]);
+}
+{
+  // two manual rows whose ps both list a container: it shows under both (as on master)
+  const rows = [row(1, BETA, { name: 'A' }), row(2, '/srv/b/docker-compose.yml', { name: 'B' })];
+  const { stacks, standalone } = groupContainers([c('shared', BETA)], rows, { manual: new Map([[1, ps('shared')], [2, ps('shared')]]) });
+  assert.deepStrictEqual(summary(stacks), [['A', ['shared']], ['B', ['shared']]]);
+  assert.deepStrictEqual(standalone, []);
 }
 {
   // a container ps lists but inspect missed is shown as on master
@@ -115,7 +134,7 @@ const containers = [
 {
   // a manual row with no containers still shows, empty
   const { stacks } = groupContainers([], [row(1, '/srv/later/docker-compose.yml', { name: 'Later' })], { manual: new Map([[1, ps()]]) });
-  assert.deepStrictEqual(stacks.map((s) => [s.name, s.containers]), [['Later', []]]);
+  assert.deepStrictEqual(summary(stacks), [['Later', []]]);
 }
 {
   // a container with a manual row's file that its ps did not list: standalone, never detected
@@ -129,17 +148,28 @@ const containers = [
   assert.deepStrictEqual(stacks, []);
   assert.deepStrictEqual(standalone, []);
 }
+{
+  // a manual row and a detected row for one file: the manual row wins; a hidden detected row
+  // never takes the file's containers either
+  const rows = [row(1, BETA, { auto: 1, project: 'beta' }), row(2, BETA, { name: 'Beta' }), row(3, BETA, { auto: 1, hidden: 1, project: 'beta2' })];
+  const live = [c('beta-api', BETA), c('other', BETA, { project: 'beta2' })];
+  const { stacks, standalone, occupied } = groupContainers(live, rows, { manual: new Map([[2, ps('beta-api')]]) });
+  assert.deepStrictEqual(summary(stacks), [['Beta', ['beta-api']]]);
+  assert.deepStrictEqual(standalone.map((x) => x.name), ['other']);
+  assert.deepStrictEqual(occupied, [2]);
+}
 
-// a manual row whose ps failed: the error shows on it; its containers are neither standalone
-// nor detected on that poll; existing detected rows still show
+// a manual row whose ps failed: the error shows on it; containers with its file are left out
+// that poll; everything else (a new unrelated project too) still shows
 {
   const live = [c('beta-api', BETA), c('beta-web', BETA), c('nginx', INFRA), c('new', '/srv/new/docker-compose.yml')];
-  const rows = [row(1, BETA, { name: 'Beta' }), row(2, INFRA, { auto: 1 })];
-  const manual = new Map([[1, { error: 'Command failed (exit 1): no such file' }]]);
+  const rows = [row(1, BETA, { name: 'Beta' }), row(2, INFRA, { auto: 1, project: 'infra' })];
+  const manual = new Map([[1, failed()]]);
   const { stacks, standalone, occupied } = groupContainers(live, rows, { manual });
   assert.deepStrictEqual(stacks.map((s) => [s.name, s.containers.map((x) => x.name), s.error || null]), [
-    ['Beta', [], 'Command failed (exit 1): no such file'],
+    ['Beta', [], failed().error],
     ['infra', ['nginx'], null],
+    ['new', ['new'], null],
   ]);
   assert.deepStrictEqual(standalone, []);
   assert.deepStrictEqual(occupied, [2]);
@@ -152,7 +182,7 @@ const containers = [
     row(2, BETA, { name: 'Beta (stage)', position: 0, auto: 1 }),
     row(3, INFRA, { auto: 1, hidden: 1 }),
     row(4, '/srv/gone/docker-compose.yml', { auto: 1 }), // auto, containers removed
-    row(5, BETA, { name: 'duplicate', auto: 1 }), // duplicate path: oldest row wins
+    row(5, BETA, { name: 'duplicate', auto: 1 }), // duplicate: oldest row wins
   ];
   const { stacks, occupied } = groupContainers(containers, rows, { note: (n) => `note:${n}`, manual: new Map([[1, ps()]]) });
   const names = stacks.map((s) => s.name);
@@ -183,6 +213,7 @@ const containers = [
   assert.deepStrictEqual(Object.fromEntries(stacks[0].containers.map((x) => [x.name, x.hasVersionInfo])), { api: true, db: false, web: true });
 
   assert.strictEqual(labelsMatchDetectedRow(c('x', MULTI).labels, row(1, MULTI, { auto: 1 })), true);
+  assert.strictEqual(labelsMatchDetectedRow(c('x', MULTI).labels, row(1, MULTI, { auto: 1, project: 'other' })), false, 'another project');
   assert.strictEqual(labelsMatchDetectedRow(c('x', INFRA).labels, row(1, OLD_LE, { auto: 1 })), false);
   assert.strictEqual(labelsMatchDetectedRow(c('x', BETA).labels, row(1, BETA)), false, 'manual rows go by their ps');
 }
@@ -200,8 +231,6 @@ const sid = db.prepare("INSERT INTO servers (env_key, name, host, ssh_username) 
 const betaId = Number(db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Beta', ?)").run(sid, BETA).lastInsertRowid);
 const live = [...containers, c('x', '/srv/two/docker-compose.yml'), c('y', '/srv/two/docker-compose.prod.yml')];
 const manualOk = new Map([[betaId, ps('beta-api', 'beta-web')]]);
-// a poll where a manual ps failed inserts nothing
-assert.strictEqual(syncDetectedStacks(db, sid, live, new Map([[betaId, { error: 'boom' }]])), 0);
 const inserted = syncDetectedStacks(db, sid, live, manualOk);
 assert.strictEqual(inserted, 5, 'infra, old LE, multi, two, two/prod (beta is the manual row)');
 assert.strictEqual(syncDetectedStacks(db, sid, live, manualOk), 0, 'idempotent');
@@ -211,18 +240,44 @@ const infraRow = rows.find((r) => r.path === INFRA);
 assert.strictEqual(infraRow.project, 'letsencrypt-docker-compose', 'auto row stores the label project');
 const names = rows.map((r) => r.name);
 assert.ok(names.includes('two') && names.includes('two/docker-compose.prod.yml'), `same-dir names are disambiguated: ${names}`);
-// the project is refreshed from the current containers
-syncDetectedStacks(db, sid, [c('nginx', INFRA, { project: 'infra' })], manualOk);
-assert.strictEqual(db.prepare('SELECT project FROM compose_stacks WHERE id = ?').get(infraRow.id).project, 'infra');
+// the same file under another project is another stack; the first keeps its -p
+syncDetectedStacks(db, sid, [c('nginx2', INFRA, { project: 'infra' })], manualOk);
+rows = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? ORDER BY id').all(sid);
+assert.strictEqual(rows.find((r) => r.id === infraRow.id).project, 'letsencrypt-docker-compose');
+assert.deepStrictEqual(rows.filter((r) => r.path === INFRA).map((r) => [r.name, r.project]), [['infra', 'letsencrypt-docker-compose'], ['infra (infra)', 'infra']]);
+// a detected row with no project yet (older data) takes the first one seen
+const legacy = Number(db.prepare("INSERT INTO compose_stacks (server_id, name, path, auto) VALUES (?, 'legacy', '/srv/legacy/docker-compose.yml', 1)").run(sid).lastInsertRowid);
+assert.strictEqual(syncDetectedStacks(db, sid, [c('l', '/srv/legacy/docker-compose.yml', { project: 'leg' })], manualOk), 0);
+assert.strictEqual(db.prepare('SELECT project FROM compose_stacks WHERE id = ?').get(legacy).project, 'leg');
+
+// a failing manual row (exit code, not hidden) gates only groups in its directory
+{
+  const s2 = db.prepare("INSERT INTO servers (env_key, name, host, ssh_username) VALUES ('st2','st2','h','u')").run().lastInsertRowid;
+  const gone = Number(db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Gone', '/srv/gone/docker-compose.yml')").run(s2).lastInsertRowid);
+  const groups = [
+    c('same-dir', '/srv/gone/docker-compose.prod.yml'), // could be Gone's containers
+    c('by-wd', '/opt/elsewhere/docker-compose.yml', { dir: '/srv/gone' }),
+    c('unrelated', '/srv/new/docker-compose.yml'),
+  ];
+  assert.strictEqual(syncDetectedStacks(db, s2, groups, new Map([[gone, failed()]])), 1);
+  assert.deepStrictEqual(db.prepare('SELECT path FROM compose_stacks WHERE server_id = ? AND auto = 1').all(s2).map((r) => r.path), ['/srv/new/docker-compose.yml']);
+  // a lost channel / timeout (no exit code) or a hidden row does not gate
+  assert.strictEqual(syncDetectedStacks(db, s2, groups.slice(0, 1), new Map([[gone, failed(null)]])), 1);
+  db.prepare('UPDATE compose_stacks SET hidden = 1 WHERE id = ?').run(gone);
+  assert.strictEqual(syncDetectedStacks(db, s2, groups.slice(1, 2), new Map([[gone, failed()]])), 1);
+}
 
 rows = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? ORDER BY id').all(sid);
 assert.strictEqual(resolveStackRef(db, sid, '0').path, BETA, 'plain number = index in id order');
 assert.strictEqual(resolveStackRef(db, sid, 1).id, rows[1].id);
 assert.strictEqual(resolveStackRef(db, sid, `id:${rows[2].id}`).path, rows[2].path);
 assert.strictEqual(resolveStackRef(db, sid, { id: rows[2].id }).path, rows[2].path);
-assert.strictEqual(resolveStackRef(db, sid, INFRA).path, INFRA);
+assert.strictEqual(resolveStackRef(db, sid, INFRA).id, infraRow.id);
 assert.strictEqual(resolveStackRef(db, sid, { path: '/home/ec2-user/stacks/infra/./docker-compose.yml' }).path, INFRA);
 assert.strictEqual(resolveStackRef(db, sid, '99'), null);
 assert.strictEqual(resolveStackRef(db, sid, 'id:99999'), null);
+// a path shared by a detected and a manual row means the manual row
+const manualInfra = Number(db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Infra', ?)").run(sid, INFRA).lastInsertRowid);
+assert.strictEqual(resolveStackRef(db, sid, INFRA).id, manualInfra);
 
 console.log('stacks tests passed');
