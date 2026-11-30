@@ -72,11 +72,12 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
   };
 
   const create = async () => {
-    const { body } = previewed;
+    const { body, preview: shown } = previewed;
     setBusy(true);
     setError('');
     try {
-      const r = await addService(env, stackIdx, body);
+      // The snapshot makes the server refuse when the stack's files changed since the preview.
+      const r = await addService(env, stackIdx, shown?.snapshot ? { ...body, snapshot: shown.snapshot } : body);
       toast.success(`${body.name} added to ${stackName} on ${env.toUpperCase()}${r?.note ? ` (${r.note})` : ''}`);
       qc.invalidateQueries({ queryKey: qk.containers(env) });
       onOpenChange(false);

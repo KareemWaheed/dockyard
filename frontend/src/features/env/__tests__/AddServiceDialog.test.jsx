@@ -165,7 +165,7 @@ describe('AddServiceDialog', { timeout: 20000 }, () => {
 
   it('creates with exactly the body that was previewed, and shows the .env permission note', async () => {
     api.addService.mockImplementation(async (_e, _i, body) => (body.dryRun
-      ? { ok: true, preview: { ...previewResponse.preview, note: '.env was mode 644; it will be set to 600 because it now holds secrets' } }
+      ? { ok: true, preview: { ...previewResponse.preview, note: '.env was mode 644; it will be set to 600 because it now holds secrets', snapshot: 'abc123' } }
       : { ok: true }));
     const { dialog, user } = renderDialog();
     await fillBasics(user, dialog);
@@ -176,7 +176,8 @@ describe('AddServiceDialog', { timeout: 20000 }, () => {
     expect(dryRun).toBe(true);
     await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
     await waitFor(() => expect(api.addService).toHaveBeenCalledTimes(2));
-    expect(api.addService.mock.calls[1][2]).toEqual(previewedBody);
+    // the previewed body, plus the preview's snapshot so the server can refuse if the files changed
+    expect(api.addService.mock.calls[1][2]).toEqual({ ...previewedBody, snapshot: 'abc123' });
   });
 
   it('leaves Tag empty when starting from a digest-pinned image', async () => {

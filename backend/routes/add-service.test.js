@@ -45,7 +45,7 @@ require.cache[require.resolve('../services/ssh')] = {
       if (chmod) { if (calls.chmodFails) throw new Error('Command failed (exit 1): chmod: Operation not permitted'); calls.modes[chmod[1]] = '600'; }
       return '';
     },
-    readFile: async (_c, p) => { calls.reads.push(p); if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
+    readFile: async (_c, p) => { calls.reads.push(p); if (calls.onRead) calls.onRead(p); if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
     writeFile: async (_c, p, content) => { calls.ops.push(`write ${p}`); files[p] = content; },
   },
 };
@@ -292,6 +292,39 @@ server.listen(0, async () => {
     assert.match((await res.json()).error, /\.env is a symlink to a missing file; fix or remove it by hand/);
     assert.strictEqual(files[STACK], beforeDangling);
     assert.ok(!calls.ops.some((o) => o.startsWith('write ')), 'no write');
+
+    // Create carries the preview's snapshot: refused when the files changed since the preview
+    const snapSvc = { name: 'snap', image: 'reg/s', tag: '1' };
+    res = await post(port, { ...snapSvc, dryRun: true });
+    const { snapshot } = (await res.json()).preview;
+    assert.match(snapshot, /^[0-9a-f]{64}$/);
+    const envBeforeSnap = files[ENV];
+    files[ENV] += 'OTHER=1\n'; // edited by hand on the server after the preview
+    calls.ops.length = 0;
+    res = await post(port, { ...snapSvc, snapshot });
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /files changed since the preview; nothing was written\. Preview again/);
+    assert.ok(!calls.ops.some((o) => o.startsWith('write ')), 'no write');
+    files[ENV] = envBeforeSnap;
+
+    // a change between the plan and the write (outside this process) is caught by the last re-read
+    let composeReads = 0;
+    const editedMeanwhile = `${files[STACK]}# edited meanwhile\n`;
+    const realReadFile = calls.onRead;
+    calls.onRead = (p) => { if (p === STACK && ++composeReads === 2) files[STACK] = editedMeanwhile; };
+    calls.ops.length = 0;
+    res = await post(port, { ...snapSvc, snapshot });
+    calls.onRead = realReadFile;
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /files changed while Add Service was running; nothing was written/);
+    assert.strictEqual(files[STACK], editedMeanwhile, 'the outside edit is kept');
+    assert.ok(!calls.ops.some((o) => o.startsWith('write ')), 'no write');
+
+    // unchanged since the preview: created
+    res = await post(port, { ...snapSvc, dryRun: true });
+    const fresh = (await res.json()).preview.snapshot;
+    res = await post(port, { ...snapSvc, snapshot: fresh });
+    assert.strictEqual(res.status, 200, await res.text());
 
     // invalid Traefik input is refused before anything is read
     calls.exec.length = 0;
