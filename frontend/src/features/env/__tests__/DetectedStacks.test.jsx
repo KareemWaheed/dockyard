@@ -22,7 +22,7 @@ beforeEach(() => {
 });
 
 describe('detected stacks', () => {
-  it('adds a service by the stack row index, and not to a multi-file stack', async () => {
+  it('adds a service by the stack id, and not to a multi-file stack', async () => {
     renderApp('/env/stage');
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Add service to beta' }));
@@ -31,7 +31,7 @@ describe('detected stacks', () => {
     await user.type(within(dialog).getByLabelText('Service name'), 'cache');
     await user.type(within(dialog).getByLabelText('Image'), 'redis:7');
     await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
-    await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 2, expect.objectContaining({ name: 'cache' })));
+    await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 'id:3', expect.objectContaining({ name: 'cache' })));
   });
 
   it('keeps the dialog on its stack when a poll adds a stack above it', async () => {
@@ -49,6 +49,6 @@ describe('detected stacks', () => {
     await user.type(within(dialog).getByLabelText('Service name'), 'cache');
     await user.type(within(dialog).getByLabelText('Image'), 'redis:7');
     await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
-    await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 2, expect.objectContaining({ name: 'cache' })));
+    await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 'id:3', expect.objectContaining({ name: 'cache' })));
   });
 });

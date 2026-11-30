@@ -32,8 +32,7 @@ export default function EnvPage() {
   // Path of the stack the Add service dialog is for: the list can change between polls
   // (detected stacks come and go), so a position in it could point at another stack.
   const [addTo, setAddTo] = useState(null);
-  const addStackIdx = q.data?.stacks?.findIndex((s) => s.path === addTo) ?? -1;
-  const addStack = addStackIdx === -1 ? null : q.data.stacks[addStackIdx];
+  const addStack = q.data?.stacks?.find((s) => s.path === addTo) ?? null;
   useEffect(() => setSelected(new Set()), [env]);
   const toggleSelect = (name) => setSelected((s) => { const n = new Set(s); n.has(name) ? n.delete(name) : n.add(name); return n; });
   const selectedContainers = flattenEnv(q.data).filter((c) => c.managed && !c.standalone && selected.has(c.name));
@@ -106,8 +105,8 @@ export default function EnvPage() {
       {addStack && (
         <AddServiceDialog
           env={env}
-          /* the stack's row index on the server (what add-service addresses), not its place on screen */
-          stackIdx={addStack.index ?? addStackIdx}
+          /* the stack's row id: stays the same whatever else is added, hidden or reordered */
+          stackIdx={`id:${addStack.id}`}
           stackName={addStack.name}
           existing={addStack.containers}
           open
@@ -118,8 +117,8 @@ export default function EnvPage() {
   );
 }
 
-// Add service edits one compose file: not for a multi-file stack or one without a stored row.
-const canAddService = (stack) => stack.index !== null && !stack.path?.includes(',');
+// Add service edits one compose file: not for a detected multi-file stack or one without a stored row.
+const canAddService = (stack) => stack.id != null && !(stack.auto && stack.path?.includes(','));
 
 function DisabledEnv({ server }) {
   const setEnabled = useSetServerEnabled();
