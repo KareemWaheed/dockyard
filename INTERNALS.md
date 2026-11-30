@@ -336,32 +336,44 @@ Each line is streamed to the browser in real time. Closing the panel closes the 
 
 Fill out the form (name, image repository, tag, restart, ports, environment rows, optional Traefik routing) → **Preview** → **Create service**.
 
-**Preview** sends the same request with `dryRun: true`: the backend reads the compose file (and the `.env` when something goes in it), plans the change exactly as it would write it, and returns the new service block and the `.env` lines. Secret values are masked (`********`) by the backend and again by the dialog. Nothing is written, no check or `up` runs, and the stack lock is not taken. The form is disabled while a request runs. Any edit drops the preview, and a preview answered after an edit is discarded; **Create service** sends exactly the body that was previewed. A refusal (duplicate name, `.env` collision, ...) already shows up at Preview, and so does the note when an existing `.env` will be made private (below).
+**Preview** sends the same request with `dryRun: true`: the backend reads the compose file (and the `.env` when something goes in it), plans the change exactly as it would write it, and returns the new service block and the `.env` lines. Secret values are masked (`********`) by the backend and again by the dialog. Nothing is written, no check or `up` runs, and the stack lock is **not** taken: a preview reads the files without it, so it can see them mid-way through another action. Only **Create service** holds the lock (below). The form is disabled while a request runs. Any edit drops the preview, and a preview answered after an edit is discarded; **Create service** sends exactly the body that was previewed, plus the preview's `snapshot` (a hash of the compose file, the `.env` and the other files that share it). Create re-reads the files under the lock and is refused when they no longer match the snapshot: "The stack's files changed since the preview; nothing was written. Preview again". A refusal (duplicate name, `.env` collision, ...) already shows up at Preview, and so does the note when an existing `.env` will be made private (below).
 
 ```bash
-# 1. Read the compose file, and the .env next to it when the tag or a secret goes there
+# 1. Read the compose file
 cat "/path/to/docker-compose.yml"
-cat "/path/to/.env"          # read as for Update Env; a missing .env is created
+#    Only when the tag or a secret goes into .env:
+#    - detected stack: check that its containers run from the compose file's directory
+docker ps -a --filter "label=com.docker.compose.project=<project>" --format '{{index .Labels "com.docker.compose.project.working_dir"}}'
+#    - read the .env as for Update Env (missing is fine: it is created in step 4; a symlink
+#      to a missing file refuses the action), and every other compose file that shares it
+cat "/path/to/.env"
+cat "/path/to/docker-compose.other.yml"
 
 # 2. When a secret goes into an existing .env that group/other can read, make it private first
 #    (if stat or chmod fails, nothing is written and the action is refused)
 stat -L -c %a "/path/to/.env"                           # e.g. 644; -L: a symlink's target, which chmod changes
 chmod 600 "/path/to/.env"
 
-# 3. Write the compose file with the new service, then the .env with the new lines.
-#    A .env that did not exist is created with mode 600 before anything is written into it.
+# 3. Read the compose file (and .env) once more; anything changed since step 1 refuses the action
+cat "/path/to/docker-compose.yml"
+
+# 4. Write the compose file with the new service, then the .env with the new lines.
+#    Right before the .env write it is (re)set to 600: always when it is new, and when a
+#    secret goes into an existing one (step 2 may be stale by then).
 echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
-touch "/path/to/.env" && chmod 600 "/path/to/.env"     # only when the .env is new
+touch "/path/to/.env" && chmod 600 "/path/to/.env"
 echo '<base64_encoded_content>' | base64 -d > "/path/to/.env"
 
-# 4. Check the whole stack before starting anything
-docker compose -f "/path/to/docker-compose.yml" config -q
+# 5. Check the whole stack before starting anything (a detected stack gets -p <project>)
+docker compose [-p <project>] -f "/path/to/docker-compose.yml" config -q
 
-# 5. Start the new service
-docker compose -f "/path/to/docker-compose.yml" up -d "new-service-name"
+# 6. Start the new service
+docker compose [-p <project>] -f "/path/to/docker-compose.yml" up -d "new-service-name"
 ```
 
-If the check or `up` fails, **both** files get their previous content back (a `.env` this action created is removed) and the error is returned (see **Validate and roll back** under Update Environment Variable). A `chmod 600` done in step 2 is not undone. The whole action holds the stack lock. When step 2 changed the mode, the result says so (".env was mode 644; it was set to 600 because it now holds secrets").
+For a **detected** stack, steps 5 and 6 carry its compose project (`-p <project>`, from its containers' label) like every other command on it; a manual stack runs without `-p`, as before. A detected stack started from several compose files is refused (see **Commands** under Load Dashboard). A detected stack reads its `.env` from its project working directory, but Dockyard writes the `.env` next to the compose file, so when anything goes into `.env` its containers' `com.docker.compose.project.working_dir` must equal the compose file's directory. When it differs, or cannot be known (no project, no containers), the action is refused: "Project app runs from /opt/x, not from /srv/app where its compose file is, so Dockyard cannot tell which .env it reads; nothing was written. ...". A service with everything inline needs no `.env` and is not checked.
+
+If the check or `up` fails, **both** files get their previous content back (a `.env` this action created is removed) and the error is returned (see **Validate and roll back** under Update Environment Variable). The exception is an `up` that the server does not answer in time: then nobody knows whether it finished, so the files are left as written ("Deploy outcome unknown ...") and need checking by hand. A `chmod 600` is never undone. Create holds the stack lock from step 1 to the end of `up` and any rollback; a preview does not take it. When step 2 changed the mode, the result says so (".env was mode 644; it was set to 600 because it now holds secrets"). Step 3 catches edits made on the server outside Dockyard between the read and the write (the lock only keeps out this Dockyard process): "The stack's files changed while Add Service was running; nothing was written. Try again".
 
 What goes where (`<SERVICE>` is the service name upper-cased, every character other than `A-Z0-9` turned into `_`; `beta-backend` → `BETA_BACKEND`):
 
@@ -380,8 +392,8 @@ A row is **secret** by default when its key matches `PASS|SECRET|KEY|TOKEN|DSN` 
 The checks below cover every compose file that reads this `.env`: the stack's own and every file of every other stack row of the same server (manual or detected; all files of a detected multi-file stack) that has a compose file in the same directory. Those are read inside the stack lock (only when something goes into `.env`); one that cannot be read refuses the action ("Cannot read X, which shares this stack's .env, so nothing was written"). Compose files in that directory that are not configured in Dockyard are not seen.
 - Each service owns the names `TAG_<P>` and `<P>_<anything>`, where `<P>` is its `<SERVICE>` part. A new service whose names could overlap another service's is refused (only when it puts something in `.env`): the same prefix (`my-app`, `my_app`, `MY.APP`), one prefix followed by `_` starting the other (`my` + key `APP_PASSWORD` would be `MY_APP_PASSWORD`, which `my-app` + `PASSWORD` owns), or `TAG_<P>` falling under the other's prefix (a service named `tag`). "Service my could use the same .env variable names as service my-app (MY_... and MY_APP_...); choose another name".
 - A variable that a compose file already reads anywhere (`${VAR}`, `${VAR:-x}`, `${VAR-x}`, `${VAR:?x}`, `$VAR`, or a bare `- VAR` / `VAR:` entry under `environment` or `build.args`; `$$VAR` is a literal) is refused, whether `.env` sets it or not: "TAG_X is already used by service web in this stack; nothing was written. Choose another service name".
-- When any service loads the stack's `.env` whole through `env_file` (a string, a list, or the long form `{ path: ... }`; `.env`, `./.env` or the absolute path, resolved against the stack directory), that service would receive every new variable, secrets included, as container environment. So no new `.env` variable is written at all: "service legacy loads .env through env_file, so a new .env variable (TAG_NEW) would reach it too; nothing was written. Keep the values inline, or point that env_file at another file". This shows at Preview. Reusing a `TAG_` variable that is already there (below) is still allowed, since it adds nothing. An `env_file` naming any other file is not affected.
-- Not set in `.env` → appended.
+- When any service loads the stack's `.env` whole through `env_file` (a string, a list, or the long form `{ path: ... }`; `.env`, `./.env` or the absolute path, resolved against the stack directory), that service would receive every new variable, secrets included, as container environment. So no new `.env` variable is written at all: "service legacy loads .env through env_file, so a new .env variable (TAG_NEW) would reach it too; nothing was written. Keep the values inline, or point that env_file at another file". This shows at Preview. Reusing a `TAG_` variable that is already there (below) is still allowed, since it adds nothing. An `env_file` path built from variables (`${ENV_DIR}/.env`, `$ENV_FILE`) may resolve to the stack's `.env`, so it counts as loading it. An `env_file` naming any other file is not affected.
+- Not set in `.env` → appended. "Set" means any line Compose's `.env` reader takes as an assignment: `NAME=v`, `export NAME=v`, `NAME = v` and `NAME: v`.
 - An existing **secret** variable is always refused with the same message, whatever its value ("X is already set in .env; nothing was written. ..."), so a dry run cannot confirm a guessed value.
 - An existing `TAG_<SERVICE>` that nothing references is reused (left alone; the preview marks it "already set, reused") only when its raw text reads as the tag: exactly what would be written, or the tag in single quotes. Anything else (another value, double quotes, an unquoted `$`) is refused: "TAG_X is already set in .env to a different value; nothing was written. Rename the service or remove TAG_X from .env by hand".
 
@@ -401,11 +413,11 @@ The checks below cover every compose file that reads this `.env`: the stack's ow
 One host gives ``Host(`a`)``; several are joined with `||` (in parentheses when a path prefix follows). Without a path prefix there is no `PathPrefix`; with no middleware picked there is no `middlewares` label. Middlewares are always chained in the order cors-open, gzip, body-limit, strip-api, whatever order they were ticked in. No `networks:` key is written, so the service joins the stack's default network only: Traefik can reach it only when that default network is one Traefik is attached to (for example a stack whose default network is the shared external one).
 
 **Refused (400 before anything is read, or an error before anything is written):**
-- A name that already exists in the stack, also one the `services` map gets through `<<` ("Service X already exists in this stack").
+- A name that already exists in the stack, also one the `services` map gets through `<<` ("Service X already exists in this stack"). Names are compared as written: under YAML 1.1 an unquoted `on:`, `yes:`, `null:` or `1:` key parses as a boolean, null or number, and still counts as the service `on`, `yes`, `null` or `1`.
 - A Traefik router or service name that another service of this stack already declares in its labels ("Traefik router X is already used by service Y in this stack"). Routers in other stacks are not checked.
 - A repository that already carries a tag or digest (`:` or `@` in its last path segment, outside `${...}`); a tag outside Docker's `[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}`.
 - Env keys outside `[A-Za-z_][A-Za-z0-9_.-]*`, a key given twice, two secret keys that map to the same variable (`db.pass` and `DB_PASS`), a secret value with a newline, a single quote or a backslash (the last two as for Update Env), and secret rows for a service name starting with a digit (it would make an invalid variable name).
-- Traefik: no host, a host that is not a hostname (letters, digits and `-` in each dot-separated label), a path prefix not matching `/[A-Za-z0-9._~/-]*`, a port outside 1–65535, an unknown middleware, `strip-api@file` without a path prefix, and a service name with a dot (it would split the label key).
+- Traefik: hosts that are neither a string nor a list of strings, no host, a host that is not a hostname (letters, digits and `-` in each dot-separated label), a path prefix not matching `/[A-Za-z0-9._~/-]*`, a port outside 1–65535, an unknown middleware, `strip-api@file` without a path prefix, and a service name with a dot (it would split the label key).
 
 The older request shape (`image` with its tag, `environment` as `{ KEY: value }`) is still accepted and writes everything inline. Two differences from before: the managed label is written in list form (`- com.dockyard.managed=true`) like the rest, and the request is validated more strictly (env values and ports must be strings, `restart` must be a plain policy such as `on-failure:3`).
 
