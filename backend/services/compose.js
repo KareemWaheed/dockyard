@@ -353,11 +353,27 @@ function envFileValue(varName, value) {
   return `'${value}'`;
 }
 
+// True when a .env value opens a quote that the same line does not close.
+function opensMultilineValue(raw) {
+  const quote = raw[0];
+  if (quote !== "'" && quote !== '"') return false;
+  for (let i = 1; i < raw.length; i++) {
+    if (raw[i] === '\\') { i++; continue; }
+    if (raw[i] === quote) return false;
+  }
+  return true;
+}
+
 // Writes `varName` into a .env. Compose uses the last assignment of a name, so that is the
 // line updated; the variable is appended when the file does not set it yet.
 function updateEnvVar(envContent, varName, newValue) {
   const text = envFileValue(varName, newValue);
   const matches = [...envContent.matchAll(envAssignmentRe(varName))];
+  // A quoted value may continue on the next lines; replacing only its first line would
+  // leave the rest behind as garbage, so such a variable is left to a human.
+  if (matches.some((m) => opensMultilineValue(m[0].slice(m[1].length)))) {
+    throw new Error(`${varName} spans several lines in .env; edit it by hand`);
+  }
   if (matches.length) {
     const last = matches[matches.length - 1];
     return envContent.slice(0, last.index) + last[1] + text + envContent.slice(last.index + last[0].length);

@@ -58,6 +58,12 @@ assert.strictEqual(updateEnvVar('A=1\r\nT=1\r\n', 'T', '9'), 'A=1\r\nT=9\r\n', '
 assert.strictEqual(readEnvVar('T=1\nexport T = "2"\n', 'T'), '2');
 assert.strictEqual(readEnvVar('T=prod-1 # pinned\n', 'T'), 'prod-1');
 assert.strictEqual(readEnvVar('X=1\n', 'T'), null);
+// A quoted value continuing on the next lines is refused rather than half-replaced.
+for (const env of ['T="line one\nline two"\n', "A=1\nT='a\nb'\nB=2\n", 'export T="x\\"\ny"\n']) {
+  assert.throws(() => updateEnvVar(env, 'T', '9'), /^Error: T spans several lines in \.env; edit it by hand$/);
+}
+assert.strictEqual(updateEnvVar('T="one line"\n', 'T', '9'), 'T=9\n', 'a closed quote on one line is fine');
+assert.strictEqual(updateEnvVar('T="a\\"b"\n', 'T', '9'), 'T=9\n', 'an escaped quote does not close');
 
 // --- compose file values: `$` is doubled in list entries, map values and new services.
 const list = 'services:\n  web:\n    image: app:1\n    environment:\n      - A=1\n';
