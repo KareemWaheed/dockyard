@@ -1,6 +1,6 @@
 const {
   insertService, parseComposeDoc, composeToJS, labelsToObject,
-  escapeComposeDollars, envFileValue, updateEnvVar, readEnvVar,
+  escapeComposeDollars, envFileValue, updateEnvVar, envAssignmentRe, varRefNames,
 } = require('./compose');
 const { isValidName } = require('./shell');
 
@@ -134,6 +134,61 @@ function refuseRouterInUse(composeContent, router) {
   }
 }
 
+// Every string in a parsed compose value, nested or not.
+function strings(value, out = []) {
+  if (typeof value === 'string') out.push(value);
+  else if (Array.isArray(value)) value.forEach((v) => strings(v, out));
+  else if (value && typeof value === 'object') Object.values(value).forEach((v) => strings(v, out));
+  return out;
+}
+
+// The variables the stack already reads, and who reads them: `${VAR}`, `${VAR:-x}`, `$VAR`...
+// anywhere in a service, plus bare `- VAR` / `VAR:` environment entries (filled from .env).
+// Map of name -> ['service web', ...].
+function referencedVars(composeContent) {
+  const doc = composeToJS(parseComposeDoc(composeContent)) || {};
+  const found = new Map();
+  const add = (varName, who) => {
+    const list = found.get(varName) || [];
+    if (!list.includes(who)) list.push(who);
+    found.set(varName, list);
+  };
+  for (const [section, value] of Object.entries(doc)) {
+    const entries = section === 'services' && value && typeof value === 'object' ? Object.entries(value) : [[null, value]];
+    for (const [svcName, svc] of entries) {
+      const who = svcName === null ? `the ${section} section` : `service ${svcName}`;
+      for (const s of strings(svc)) varRefNames(s).forEach((n) => add(n, who));
+      const env = svcName === null ? null : svc?.environment;
+      if (Array.isArray(env)) env.filter((e) => typeof e === 'string' && !e.includes('=')).forEach((e) => add(e.trim(), who));
+      else if (env && typeof env === 'object') Object.entries(env).filter(([, v]) => v == null).forEach(([k]) => add(k, who));
+    }
+  }
+  return found;
+}
+
+// `my-app`, `my_app` and `MY.APP` would all name TAG_MY_APP and MY_APP_<KEY>.
+function refuseVarPartClash(services, name) {
+  if (!services || typeof services !== 'object') return;
+  const clash = Object.keys(services).find((other) => other !== name && varPart(other) === varPart(name));
+  if (clash) {
+    throw new Error(`Service ${name} would use the same .env variable names as service ${clash} (${varPart(name)}_...); choose another name`);
+  }
+}
+
+// The text after `NAME=` on the last line that sets it (what Compose uses), or null.
+function rawEnvValue(envContent, varName) {
+  const matches = [...envContent.matchAll(envAssignmentRe(varName))];
+  if (!matches.length) return null;
+  const last = matches[matches.length - 1];
+  return last[0].slice(last[1].length).trimEnd();
+}
+
+// Reuse only text that Compose reads exactly as `value`: what we would write, or the value
+// single-quoted (read literally). `X=a$B` unquoted is substituted, so it does not match `a$B`.
+function sameEnvText(raw, value, text) {
+  return raw === text || raw === `'${value}'`;
+}
+
 // Plans adding `def` (already validated) to the stack.
 // envContent: the stack's .env text, or null when it does not exist (only read when needed).
 // Returns { compose, env, block, envLines }: env is null when the .env is not changed;
@@ -169,20 +224,31 @@ function planAddService(composeContent, envContent, def) {
   if (environment.length) service.environment = environment;
 
   const compose = insertService(composeContent, name, service);
+  const existing = composeToJS(parseComposeDoc(composeContent))?.services;
+  refuseVarPartClash(existing, name);
+  const referenced = referencedVars(composeContent);
 
-  // .env: variables are only ever added. One that is already set to the same value is
-  // reused; one set to another value belongs to something else and is refused, so this
-  // never changes what another service reads.
+  // .env: variables are only ever added, and never ones the stack already uses, so this
+  // never changes what another service reads. Only a TAG_ variable that nothing references
+  // and that holds exactly the text we would write is reused (e.g. left over from a removed
+  // service). An existing secret variable is always refused with the same message, so the
+  // preview never tells whether a guessed value matches.
   let env = envContent ?? '';
   let envChanged = false;
   const envLines = [];
   for (const v of vars) {
-    const current = envContent == null ? null : readEnvVar(envContent, v.name);
-    const reused = current !== null;
-    if (reused && current !== v.value) {
-      throw new Error(`${v.name} is already set in .env to a different value; nothing was written. Rename the service or remove ${v.name} from .env by hand`);
+    const users = referenced.get(v.name);
+    if (users) {
+      throw new Error(`${v.name} is already used by ${users.join(', ')} in this stack; nothing was written. Choose another service name`);
     }
     const text = envFileValue(v.name, v.value); // refuses values .env cannot hold
+    const current = envContent == null ? null : rawEnvValue(envContent, v.name);
+    const reused = current !== null;
+    if (reused && (v.secret || !sameEnvText(current, v.value, text))) {
+      throw new Error(v.secret
+        ? `${v.name} is already set in .env; nothing was written. Rename the service or remove ${v.name} from .env by hand`
+        : `${v.name} is already set in .env to a different value; nothing was written. Rename the service or remove ${v.name} from .env by hand`);
+    }
     if (!reused) {
       env = updateEnvVar(env, v.name, v.value);
       envChanged = true;
@@ -202,4 +268,5 @@ function needsEnvFile(def) {
 
 module.exports = {
   MASK, MIDDLEWARES, tagVarName, secretVarName, validateAddService, traefikLabels, planAddService, needsEnvFile,
+  referencedVars, rawEnvValue, sameEnvText,
 };

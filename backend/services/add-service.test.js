@@ -68,18 +68,51 @@ assert.ok(p.compose.endsWith(p.block.replace(/^services:\r?\n/, '')), 'preview b
 p = plan(stack, null, stage);
 assert.strictEqual(p.env, "TAG_BETA_BACKEND=stage-12\nBETA_BACKEND_DB_PASSWORD='p$ss #1'\n");
 
-// --- Collisions: a variable set to another value is refused, never overwritten; the same value is reused.
+// --- Collisions: a variable set to another value is refused, never overwritten.
 assert.throws(() => plan(stack, 'TAG_BETA_BACKEND=stage-11\n', stage), /TAG_BETA_BACKEND is already set in \.env to a different value/);
-assert.throws(
-  () => plan(stack, 'BETA_BACKEND_DB_PASSWORD=other\n', stage),
-  (err) => /BETA_BACKEND_DB_PASSWORD is already set/.test(err.message) && !err.message.includes('other') && !err.message.includes('p$ss'),
-  'secret collision names the variable only',
-);
-p = plan(stack, "TAG_BETA_BACKEND=stage-12\nBETA_BACKEND_DB_PASSWORD='p$ss #1'\n", stage);
+// An existing secret variable is refused whatever its value, with one message, so a dry run
+// cannot be used to test guesses against it.
+const secretRefusal = (envText) => {
+  try { plan(stack, envText, stage); } catch (err) { return err.message; }
+  return null;
+};
+const sameValue = secretRefusal("BETA_BACKEND_DB_PASSWORD='p$ss #1'\n");
+const otherValue = secretRefusal('BETA_BACKEND_DB_PASSWORD=other\n');
+assert.match(sameValue, /BETA_BACKEND_DB_PASSWORD is already set in \.env; nothing was written/);
+assert.strictEqual(sameValue, otherValue, 'same refusal whether the guess matches or not');
+assert.ok(!sameValue.includes('p$ss') && !otherValue.includes('other'), 'never echoes a value');
+// A leftover TAG_ variable nobody references, holding exactly the tag, is reused.
+const tagOnly = { ...stage, environment: [] };
+p = plan(stack, 'TAG_BETA_BACKEND=stage-12\n', tagOnly);
 assert.strictEqual(p.env, null, 'nothing new for .env: it is not written');
-assert.deepStrictEqual(p.envLines.map((l) => l.reused), [true, true]);
+assert.deepStrictEqual(p.envLines.map((l) => l.reused), [true]);
+assert.strictEqual(plan(stack, "TAG_BETA_BACKEND='stage-12'\n", tagOnly).env, null, 'single-quoted same text is reused');
 p = plan(stack, 'TAG_BETA_BACKEND=stage-12\n', stage);
 assert.strictEqual(p.env, "TAG_BETA_BACKEND=stage-12\nBETA_BACKEND_DB_PASSWORD='p$ss #1'\n", 'only the missing variable is added');
+
+// --- Reuse compares the raw text: unquoted `a$B` is substituted by Compose, so it is not `a$B`.
+const { sameEnvText, rawEnvValue } = require('./add-service');
+const { envFileValue } = require('./compose');
+assert.strictEqual(rawEnvValue('X_P=a$B\n', 'X_P'), 'a$B');
+assert.strictEqual(sameEnvText(rawEnvValue('X_P=a$B\n', 'X_P'), 'a$B', envFileValue('X_P', 'a$B')), false);
+assert.strictEqual(sameEnvText(rawEnvValue("X_P='a$B'\n", 'X_P'), 'a$B', envFileValue('X_P', 'a$B')), true);
+assert.strictEqual(sameEnvText(rawEnvValue('X_P="a$B"\n', 'X_P'), 'a$B', envFileValue('X_P', 'a$B')), false, 'double quotes substitute too');
+
+// --- A variable the stack already reads is never reused or added, whatever .env holds.
+const usesMyApp = 'services:\n  my-app:\n    image: reg/app:${TAG_MY_APP}\n';
+assert.throws(() => plan(usesMyApp, 'TAG_MY_APP=1\n', { name: 'my_app', image: 'reg/app', tag: '1' }), /same \.env variable names as service my-app/);
+const otherUser = 'services:\n  api:\n    image: reg/api:${TAG_MY_APP}\n';
+assert.throws(() => plan(otherUser, 'TAG_MY_APP=1\n', { name: 'my_app', image: 'reg/app', tag: '1' }), /TAG_MY_APP is already used by service api in this stack/);
+const webDefault = 'services:\n  web:\n    image: reg/web:${TAG_WEB:-latest}\n';
+assert.throws(() => plan(webDefault, null, { name: 'WEB', image: 'reg/web', tag: '2' }), /Service WEB would use the same \.env variable names as service web \(WEB_\.\.\.\); choose another name/);
+assert.throws(() => plan('services:\n  old:\n    image: reg/web:${TAG_WEB:-latest}\n', null, { name: 'WEB', image: 'reg/web', tag: '2' }), /TAG_WEB is already used by service old in this stack/, '${VAR:-default} with no .env line');
+for (const ref of ['$TAG_NEW', '${TAG_NEW-x}', '${TAG_NEW:?missing}']) {
+  assert.throws(() => plan(`services:\n  a:\n    image: reg/a:1\n    command: echo ${ref}\n`, null, { name: 'new', image: 'reg/n', tag: '1' }), /TAG_NEW is already used by service a/, ref);
+}
+assert.throws(() => plan('services:\n  a:\n    image: reg/a:1\n    environment:\n      - NEW_DB_PASSWORD\n', null,
+  { name: 'new', image: 'reg/n', tag: '1', environment: [{ key: 'DB_PASSWORD', value: 'x', secret: true }] }), /NEW_DB_PASSWORD is already used by service a/, 'bare env entry');
+assert.ok(plan('services:\n  a:\n    image: reg/a:1\n    command: echo $$TAG_NEW\n', null, { name: 'new', image: 'reg/n', tag: '1' }), '$$ is a literal, not a reference');
+assert.throws(() => plan('services:\n  my-app:\n    image: r:1\n', null, { name: 'MY.APP', image: 'r', tag: '1' }), /same \.env variable names as service my-app/);
 
 // --- A value .env cannot hold is refused (same rule as Update Env), without echoing it.
 assert.throws(

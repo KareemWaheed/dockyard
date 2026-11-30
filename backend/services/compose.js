@@ -633,6 +633,8 @@ module.exports = {
   labelsToObject,
   escapeComposeDollars,
   envFileValue,
+  envAssignmentRe,
+  varRefNames,
   validateEnvChanges,
   applyEnvChanges,
 };
