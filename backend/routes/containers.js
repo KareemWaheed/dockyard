@@ -54,9 +54,13 @@ router.post('/:env/:containerName/:action', (req, res, next) => {
   if (req.params.action === 'note') return next();
   const server = db.prepare('SELECT id FROM servers WHERE env_key = ?').get(req.params.env);
   if (!server) return res.status(404).json({ error: `Unknown environment: ${req.params.env}` });
-  const { stackPath, serviceName } = req.body || {};
+  const { stackPath, stackId, serviceName } = req.body || {};
   if (!isValidName(serviceName)) return res.status(400).json({ error: 'Invalid service name' });
-  const stack = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? AND path = ? ORDER BY id').get(server.id, stackPath);
+  // The row the dashboard sent (stackId), as long as its path matches; otherwise the row with
+  // that path, a manual one first (one file can also be a detected stack of another project).
+  const stack = (stackId != null
+    && db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? AND id = ? AND path = ?').get(server.id, Number(stackId), stackPath))
+    || db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? AND path = ? ORDER BY auto, id').get(server.id, stackPath);
   if (!stack) return res.status(400).json({ error: 'Unknown stack path for this environment' });
   // A stack started from several compose files (detected from its labels) only gets the
   // lifecycle actions, which pass every file; an edit would have to pick one file to change.

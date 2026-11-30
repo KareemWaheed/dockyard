@@ -5,7 +5,7 @@ import { cn } from '@/lib/utils';
 export function InfoTab({ env, container }) {
   const q = useQuery({
     queryKey: ['version-info', env, container.name],
-    queryFn: () => fetchVersionInfo(env, container.name, { stackPath: container.stackPath, serviceName: container.serviceName || container.name }),
+    queryFn: () => fetchVersionInfo(env, container.name, { stackPath: container.stackPath, stackId: container.stackId, serviceName: container.serviceName || container.name }),
   });
   if (q.isLoading) return <p className="text-muted-foreground">Loading build info…</p>;
   if (q.isError) return <p className="text-bad">Could not read build info: {q.error.message}</p>;
