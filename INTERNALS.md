@@ -204,6 +204,8 @@ docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 
 > Files are always written via `base64 -d` pipe to avoid shell quoting issues with special characters.
 
+> **Validate and roll back (Update Tag, Update Env, Managed toggle):** after writing, the backend runs `docker compose -f "/path/to/docker-compose.yml" config -q` before `up`. If that check or `up` fails, the files it wrote get their previous content back (a `.env` it created is removed) and the error is returned. A `.env` that cannot be read for any reason other than "No such file" aborts the action before anything is written.
+
 ---
 
 ### Restart  `↻` button

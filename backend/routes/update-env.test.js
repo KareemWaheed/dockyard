@@ -10,7 +10,7 @@ process.env.CONFIG_PATH = path.join(tmp, 'missing.json');
 process.env.NOTES_PATH = path.join(tmp, 'notes.json');
 
 // Stub SSH before the route module loads it.
-const calls = { exec: [], writes: [] };
+const calls = { exec: [], writes: [], failOn: null };
 const files = {
   '/srv/app/docker-compose.yml': 'services:\n  web:\n    image: app:1\n    environment:\n      - A=1\n      - B=${B}\n',
   '/srv/app/.env': 'B=old\n',
@@ -18,8 +18,12 @@ const files = {
 require.cache[require.resolve('../services/ssh')] = {
   exports: {
     connect: async () => ({}),
-    exec: async (_c, cmd) => { calls.exec.push(cmd); return ''; },
-    readFile: async (_c, p) => { if (p in files) return files[p]; throw new Error('ENOENT'); },
+    exec: async (_c, cmd) => {
+      calls.exec.push(cmd);
+      if (calls.failOn && cmd.includes(calls.failOn)) throw new Error(`Command failed (exit 1): ${calls.failOn.trim()} broke`);
+      return '';
+    },
+    readFile: async (_c, p) => { if (p in files) return files[p]; throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`); },
     writeFile: async (_c, p, content) => { calls.writes.push(p); files[p] = content; },
   },
 };
@@ -65,6 +69,21 @@ server.listen(0, async () => {
       assert.strictEqual(r.status, 400, `should reject ${JSON.stringify(bad)}`);
     }
     assert.strictEqual(calls.writes.length + calls.exec.length, 0, 'nothing touched on rejection');
+
+    // config -q or up fails: both files restored, error returned; up never runs after a failed check
+    for (const failOn of ['config -q', ' up -d ']) {
+      const before = { ...files };
+      calls.exec.length = 0; calls.writes.length = 0; calls.failOn = failOn;
+      r = await post(port, { ...base, changes: [{ key: 'A', value: 'bad' }, { key: 'B', value: 'bad' }] });
+      calls.failOn = null;
+      assert.strictEqual(r.status, 500, `${failOn}: error status`);
+      const { error } = await r.json();
+      assert.match(error, new RegExp(`${failOn.trim()} broke`), `${failOn}: underlying error reported`);
+      assert.match(error, /previous files were restored/, `${failOn}: restore reported`);
+      assert.strictEqual(files['/srv/app/docker-compose.yml'], before['/srv/app/docker-compose.yml'], `${failOn}: compose restored`);
+      assert.strictEqual(files['/srv/app/.env'], before['/srv/app/.env'], `${failOn}: .env restored`);
+      assert.strictEqual(calls.exec.filter((c) => c.includes(' up -d ')).length, failOn === 'config -q' ? 0 : 1, `${failOn}: up runs only after a passing check`);
+    }
     console.log('update-env route tests passed');
   } catch (err) {
     console.error(err);
