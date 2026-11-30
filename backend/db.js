@@ -257,6 +257,11 @@ try {
 try {
   db.exec("ALTER TABLE compose_stacks ADD COLUMN position INTEGER");
 } catch {}
+// Compose project of the stack (from its containers' label, or resolved for a manual row);
+// compose commands pass it as `-p` so a stack started with `-p` is addressed correctly.
+try {
+  db.exec("ALTER TABLE compose_stacks ADD COLUMN project TEXT");
+} catch {}
 
 // Ensure projects have params arrays (migration for pre-params configs)
 try {

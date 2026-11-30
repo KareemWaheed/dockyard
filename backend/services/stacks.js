@@ -5,6 +5,9 @@
 // not by its project name: two compose files can run under one project name, and each
 // container belongs to the file(s) it was created from. Rows in `compose_stacks` with the
 // same path override the detected stack (display name, version info, order, hidden).
+//
+// Rows are either manual (auto = 0: registered in Settings, `path` is ONE compose file) or
+// detected (auto = 1: inserted by the poll, `path` is the label's file list, comma-joined).
 const path = require('path').posix;
 const { shellQuote } = require('./shell');
 
@@ -18,37 +21,59 @@ const LABELS = {
 };
 
 const VERSION_INFO_FORMATS = ['json', 'properties'];
+// A version-info label may only point at one of these files (the label is set by whoever
+// builds the image; it must not turn "build info" into "cat any file in the container").
+const VERSION_INFO_BASENAMES = ['git.properties', 'build-info.json', 'version.json'];
 
-// "a.yml, b.yml" -> ['a.yml', 'b.yml'] as written (used to build commands).
+// "a.yml, b.yml" -> ['a.yml', 'b.yml'] as written. Only for detected file lists.
 function stackFiles(stackPath) {
   return String(stackPath || '').split(',').map((f) => f.trim()).filter(Boolean);
 }
 
-function isMultiFile(stackPath) {
-  return stackFiles(stackPath).length > 1;
+// The compose files of a row: a manual row's path is one file, even if it contains a comma.
+function rowFiles(row) {
+  if (!row) return [];
+  return row.auto ? stackFiles(row.path) : [String(row.path || '').trim()];
 }
 
-// The `-f` flags for a stack: every compose file, in order. Running a command with only some
-// of a multi-file stack's files would recreate its containers without the others' settings.
-function composeFileFlags(stackPath) {
-  const files = stackFiles(stackPath);
-  return (files.length ? files : [stackPath]).map((f) => `-f ${shellQuote(f)}`).join(' ');
+// True for a detected stack started from several compose files. Takes a row (preferred) or
+// a detected file list.
+function isMultiFile(rowOrPath) {
+  if (rowOrPath && typeof rowOrPath === 'object') return rowFiles(rowOrPath).length > 1;
+  return stackFiles(rowOrPath).length > 1;
 }
 
-// Comparable form of a stack path: each file normalised (relative ones resolved against the
-// project's working dir when it is known), joined with ','.
+// Arguments that select a stack for `docker compose`: `-p <project>` when the row's project
+// is known (a stack started with `-p` resolves to another project without it), then every
+// compose file in order (a command with only some of a multi-file stack's files would
+// recreate its containers without the others' settings).
+function composeArgs(row) {
+  const project = row?.project ? `-p ${shellQuote(row.project)} ` : '';
+  return project + rowFiles(row).map((f) => `-f ${shellQuote(f)}`).join(' ');
+}
+
+// Comparable form of a detected file list: each file normalised (relative ones resolved
+// against the project's working dir when it is known), joined with ','.
 function normalizeStackPath(stackPath, workingDir) {
   return stackFiles(stackPath)
     .map((f) => (path.isAbsolute(f) || !workingDir ? path.normalize(f) : path.resolve(workingDir, f)))
     .join(',');
 }
 
+// Comparable form of a row's path.
+function rowKey(row) {
+  return row.auto ? normalizeStackPath(row.path) : path.normalize(String(row.path || '').trim());
+}
+
+const isComposeFile = (f) => path.isAbsolute(f) && /\.ya?ml$/i.test(f);
+
 // The stack key a container carries, or null when it was not created by Compose (or by a
-// Compose too old to record its files).
+// Compose too old to record its files), or when a file is not an absolute .yml/.yaml path.
 function stackKeyFromLabels(labels) {
   const files = labels?.[LABELS.configFiles];
   if (!files || !stackFiles(files).length) return null;
-  return normalizeStackPath(files, labels[LABELS.workingDir]);
+  const key = normalizeStackPath(files, labels[LABELS.workingDir]);
+  return stackFiles(key).every(isComposeFile) ? key : null;
 }
 
 // Default display name: the directory of the (first) compose file, e.g. `beta` for
@@ -58,12 +83,17 @@ function defaultStackName(stackPath) {
   return path.basename(path.dirname(first)) || path.basename(first) || first;
 }
 
+// Compose's default project name for a directory (lowercase, [a-z0-9_-] only).
+function defaultProjectName(dir) {
+  return path.basename(dir || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+}
+
 // Where a container keeps its build metadata. Labels on the container win
 // (`com.dockyard.version-info.path` + `.format`), then the stack row's version_info_json.
 // Returns { path, format, source } or null.
 function resolveVersionInfo(labels, serviceName, stackVersionInfo) {
   const labelPath = labels?.[LABELS.versionInfoPath];
-  if (labelPath) {
+  if (labelPath && path.isAbsolute(labelPath) && VERSION_INFO_BASENAMES.includes(path.basename(labelPath))) {
     const fmt = labels[LABELS.versionInfoFormat];
     const format = fmt
       ? (VERSION_INFO_FORMATS.includes(fmt) ? fmt : null)
@@ -87,14 +117,126 @@ const byDisplayOrder = (a, b) => {
   return pa - pb || a.id - b.id;
 };
 
-// Detected stacks: Map key -> { path, project }.
-function detectStacks(containers) {
-  const found = new Map();
-  for (const c of containers) {
-    const key = stackKeyFromLabels(c.labels);
-    if (key && !found.has(key)) found.set(key, { path: key, project: c.labels[LABELS.project] || '' });
+// Row a container's labels point at, without project fallback: the row with the same file
+// list, or a manual row whose file is the first of the list (a stack started with no -f
+// picks up docker-compose.override.yml as a second file).
+function labelMatcher(rows) {
+  const ordered = [...rows].sort(byId);
+  const byKey = new Map();
+  for (const r of ordered) {
+    const k = rowKey(r);
+    if (!byKey.has(k)) byKey.set(k, r); // duplicate paths: the oldest row wins
   }
-  return found;
+  return {
+    ordered,
+    byKey,
+    match(key) {
+      if (!key) return null;
+      const exact = byKey.get(key);
+      if (exact) return exact;
+      const first = byKey.get(stackFiles(key)[0]);
+      return first && !first.auto ? first : null;
+    },
+  };
+}
+
+// Assigns containers to rows. `resolved` (Map rowId -> { project, dirs }) is the project of
+// manual rows that got no container by labels; such a row claims the left-over containers of
+// that project whose working dir is one of `dirs` (or that carry no working dir / file
+// labels: containers from an old Compose). Returns
+//   { members: Map rowId -> containers, detected: Map key -> containers, standalone }
+function assignContainers(containers, rows, resolved = new Map()) {
+  const m = labelMatcher(rows);
+  const members = new Map();
+  const pending = [];
+  for (const c of containers) {
+    const row = m.match(stackKeyFromLabels(c.labels));
+    if (row) {
+      if (!members.has(row.id)) members.set(row.id, []);
+      members.get(row.id).push(c);
+    } else pending.push(c);
+  }
+
+  const claimed = new Set();
+  for (const row of m.ordered) {
+    const r = resolved.get(row.id);
+    if (row.auto || members.has(row.id) || !r?.project) continue;
+    const dirs = new Set((r.dirs || []).filter(Boolean).map((d) => path.normalize(d)));
+    const mine = pending.filter((c) => {
+      if (claimed.has(c) || c.labels?.[LABELS.project] !== r.project) return false;
+      const wd = c.labels[LABELS.workingDir];
+      return wd ? dirs.has(path.normalize(wd)) : true;
+    });
+    if (!mine.length) continue;
+    mine.forEach((c) => claimed.add(c));
+    members.set(row.id, mine);
+  }
+
+  const detected = new Map();
+  const standalone = [];
+  for (const c of pending) {
+    if (claimed.has(c)) continue;
+    const key = stackKeyFromLabels(c.labels);
+    if (!key) { standalone.push(c); continue; }
+    if (!detected.has(key)) detected.set(key, []);
+    detected.get(key).push(c);
+  }
+  return { members, detected, standalone };
+}
+
+// Manual rows that got no container by their labels while some containers are still
+// unassigned: the poll resolves their project (resolveRowProject) so they can claim them.
+function rowsNeedingProject(containers, rows) {
+  const { members, detected, standalone } = assignContainers(containers, rows);
+  if (!detected.size && !standalone.some((c) => c.labels?.[LABELS.project])) return [];
+  return rows.filter((r) => !r.auto && !members.has(r.id));
+}
+
+// Runs on the server: the real directory of a manual row's compose file and the project name
+// Compose gives it (top-level `name:`, COMPOSE_PROJECT_NAME in .env, or the directory).
+// Returns { project, dirs } or null when the file cannot be read by Compose.
+async function resolveRowProject(exec, conn, dc, row) {
+  const file = rowFiles(row)[0];
+  const dir = path.dirname(file);
+  let out;
+  try {
+    out = await exec(conn, `readlink -f -- ${shellQuote(dir)} 2>/dev/null; echo; ${dc} -f ${shellQuote(file)} config --format json 2>/dev/null || true`);
+  } catch {
+    return null;
+  }
+  const nl = out.indexOf('\n');
+  const realDir = out.slice(0, nl).trim();
+  let cfg;
+  try { cfg = JSON.parse(out.slice(nl + 1)); } catch { return null; }
+  const project = cfg?.name || defaultProjectName(realDir || dir);
+  return project ? { project, dirs: [dir, realDir] } : null;
+}
+
+// Inserts an `auto` row for every detected file list that has none, and records each row's
+// compose project (from its containers' label, or the one resolved for a manual row), which
+// commands pass as `-p`. Returns the number of rows inserted.
+function syncDetectedStacks(db, serverId, containers, resolved = new Map()) {
+  const rows = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(serverId);
+  const { members, detected } = assignContainers(containers, rows, resolved);
+  const names = new Set(rows.map((r) => r.name));
+  const insert = db.prepare('INSERT INTO compose_stacks (server_id, name, path, version_info_json, auto, hidden, project) VALUES (?, ?, ?, ?, 1, 0, ?)');
+  const setProject = db.prepare('UPDATE compose_stacks SET project = ? WHERE id = ?');
+  let inserted = 0;
+  db.transaction(() => {
+    for (const row of rows) {
+      const project = members.get(row.id)?.[0]?.labels?.[LABELS.project] || resolved.get(row.id)?.project;
+      if (project && project !== row.project) setProject.run(project, row.id);
+    }
+    for (const [key, list] of detected) {
+      let name = defaultStackName(key);
+      // Two compose files in one directory: `app/docker-compose.prod.yml` instead of `app` twice.
+      if (names.has(name)) name = `${name}/${path.basename(stackFiles(key)[0])}`;
+      insert.run(serverId, name, key, '{}', list[0].labels[LABELS.project] || null);
+      names.add(name);
+      inserted++;
+    }
+  })();
+  return inserted;
 }
 
 // Groups inspected containers ({ name, labels, ... }) into stacks using the server's
@@ -104,38 +246,27 @@ function detectStacks(containers) {
 //     was inserted by detection (auto) — then the project is gone and it is left out
 //   - hidden rows are left out together with their containers
 //   - containers without compose labels are standalone
-function groupContainers(containers, rows, { note = () => '' } = {}) {
+function groupContainers(containers, rows, { note = () => '', resolved = new Map() } = {}) {
+  const { members, detected, standalone } = assignContainers(containers, rows, resolved);
   const ordered = [...rows].sort(byId);
   const indexOf = new Map(ordered.map((r, i) => [r.id, i]));
-  const rowByKey = new Map();
+  const seen = new Set();
+  const entries = [];
   for (const r of ordered) {
-    const key = normalizeStackPath(r.path);
-    if (!rowByKey.has(key)) rowByKey.set(key, r); // duplicate paths: the oldest row wins
+    const k = rowKey(r);
+    if (seen.has(k)) continue; // duplicate path: only the oldest row shows
+    seen.add(k);
+    entries.push({ row: r, list: members.get(r.id) || [] });
   }
-
-  const members = new Map(); // key -> containers
-  const standalone = [];
-  for (const c of containers) {
-    const key = stackKeyFromLabels(c.labels);
-    if (!key) {
-      standalone.push({ ...c, note: note(c.name), stackPath: null, stackName: null, standalone: true });
-      continue;
-    }
-    if (!members.has(key)) members.set(key, []);
-    members.get(key).push(c);
+  entries.sort((a, b) => byDisplayOrder(a.row, b.row));
+  // A detected path with no row (not synced) still shows last, with its default name.
+  for (const [key, list] of detected) {
+    entries.push({ row: { id: null, path: key, name: defaultStackName(key), auto: 1, hidden: 0, position: null }, list });
   }
-
-  // A detected path with no row (not synced yet) still shows, with its default name.
-  const entries = [...rowByKey.entries()].map(([key, row]) => ({ key, row }));
-  for (const key of members.keys()) {
-    if (!rowByKey.has(key)) entries.push({ key, row: { id: null, path: key, name: defaultStackName(key), auto: 1, hidden: 0, position: null } });
-  }
-  entries.sort((a, b) => (a.row.id === null) - (b.row.id === null) || (a.row.id === null ? 0 : byDisplayOrder(a.row, b.row)));
 
   const stacks = [];
-  for (const { key, row } of entries) {
+  for (const { row, list } of entries) {
     if (row.hidden) continue;
-    const list = members.get(key) || [];
     if (!list.length && row.auto) continue;
     const vi = parseVersionInfoJson(row);
     const enriched = list
@@ -157,37 +288,25 @@ function groupContainers(containers, rows, { note = () => '' } = {}) {
       name: row.name,
       path: row.path,
       auto: !!row.auto,
-      project: list[0]?.labels?.[LABELS.project] || null,
+      project: list[0]?.labels?.[LABELS.project] || row.project || null,
       containers: enriched,
     });
   }
-  return { stacks, standalone };
+  return {
+    stacks,
+    standalone: standalone.map((c) => ({ ...c, note: note(c.name), stackPath: null, stackName: null, standalone: true })),
+  };
 }
 
-// Inserts an `auto` compose_stacks row for every detected compose file that has none, so
-// action routes (which only accept a registered path) and Settings work for it. Returns the
-// number of rows inserted.
-function syncDetectedStacks(db, serverId, containers) {
-  const detected = detectStacks(containers);
-  if (!detected.size) return 0;
-  const rows = db.prepare('SELECT id, name, path FROM compose_stacks WHERE server_id = ?').all(serverId);
-  const known = new Set(rows.map((r) => normalizeStackPath(r.path)));
-  const names = new Set(rows.map((r) => r.name));
-  const insert = db.prepare('INSERT INTO compose_stacks (server_id, name, path, version_info_json, auto, hidden) VALUES (?, ?, ?, ?, 1, 0)');
-  let inserted = 0;
-  db.transaction(() => {
-    for (const { path: key } of detected.values()) {
-      if (known.has(key)) continue;
-      let name = defaultStackName(key);
-      // Two compose files in one directory: `app/docker-compose.prod.yml` instead of `app` twice.
-      if (names.has(name)) name = `${name}/${path.basename(stackFiles(key)[0])}`;
-      insert.run(serverId, name, key, '{}');
-      known.add(key);
-      names.add(name);
-      inserted++;
-    }
-  })();
-  return inserted;
+// Whether a container (by its labels) belongs to a stack row: same file list, a manual row
+// whose file is the list's first, or the row's recorded project.
+function containerInStack(labels, row) {
+  if (!row) return false;
+  const key = stackKeyFromLabels(labels);
+  const k = rowKey(row);
+  if (key && (key === k || (!row.auto && stackFiles(key)[0] === k))) return true;
+  // A manual row can own containers by project (see assignContainers); a detected row only by files.
+  return !row.auto && !!row.project && labels?.[LABELS.project] === row.project;
 }
 
 // Finds a server's stack row by id, path or index. `ref` is either an object
@@ -207,8 +326,11 @@ function resolveStackRef(db, serverId, ref) {
   if (!by || typeof by !== 'object') return null;
   if (by.id != null) return rows.find((r) => r.id === Number(by.id)) || null;
   if (by.path != null) {
-    const key = normalizeStackPath(by.path);
-    return rows.find((r) => r.path === by.path) || rows.find((r) => normalizeStackPath(r.path) === key) || null;
+    const p = String(by.path);
+    return rows.find((r) => r.path === p)
+      || rows.find((r) => rowKey(r) === normalizeStackPath(p))
+      || rows.find((r) => rowKey(r) === path.normalize(p.trim()))
+      || null;
   }
   if (by.index != null) return Number.isInteger(Number(by.index)) ? rows[Number(by.index)] || null : null;
   return null;
@@ -217,15 +339,21 @@ function resolveStackRef(db, serverId, ref) {
 module.exports = {
   LABELS,
   stackFiles,
+  rowFiles,
+  rowKey,
   isMultiFile,
-  composeFileFlags,
+  composeArgs,
   normalizeStackPath,
   stackKeyFromLabels,
   defaultStackName,
+  defaultProjectName,
   resolveVersionInfo,
   parseVersionInfoJson,
-  detectStacks,
-  groupContainers,
+  assignContainers,
+  rowsNeedingProject,
+  resolveRowProject,
   syncDetectedStacks,
+  groupContainers,
+  containerInStack,
   resolveStackRef,
 };

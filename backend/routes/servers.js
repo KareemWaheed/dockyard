@@ -4,7 +4,7 @@ const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const db = require('../db');
 const { connect, exec } = require('../services/ssh');
 const { parseBatchInspect } = require('../services/docker');
-const { groupContainers, syncDetectedStacks } = require('../services/stacks');
+const { groupContainers, syncDetectedStacks, rowsNeedingProject, resolveRowProject } = require('../services/stacks');
 const { getNote } = require('../notes');
 const { decryptField } = require('../encryption');
 const { shellQuote } = require('../services/shell');
@@ -39,24 +39,38 @@ router.get('/:env/containers', async (req, res) => {
     const conn = await connect(env, serverCfg);
     // One `docker ps -a` + one batch inspect for the whole host; containers are grouped into
     // stacks by their compose labels (services/stacks.js), so stacks need not be registered.
+    // A container that went away after `ps` (e.g. during a recreate) makes `docker inspect`
+    // exit 1, but it still prints the others: ignore the exit code and use what it printed.
     const listContainers = async () => {
       const ids = (await exec(conn, 'docker ps -a --no-trunc --format "{{.ID}}"')).split('\n').map((s) => s.trim()).filter(Boolean);
       if (!ids.length) return [];
-      const inspectMap = parseBatchInspect(await exec(conn, `docker inspect ${ids.map(shellQuote).join(' ')}`));
+      const inspectMap = parseBatchInspect(await exec(conn, `docker inspect ${ids.map(shellQuote).join(' ')} 2>/dev/null; true`));
       return Object.entries(inspectMap).map(([name, info]) => ({ name, ...info }));
     };
-    // `docker inspect` fails when a container went away after `ps` (e.g. during a recreate):
-    // list again once. No fallback after that: without labels every container would look standalone.
+    // Output that does not parse: list again once. No fallback after that: without labels
+    // every container would look standalone.
     let containers;
     try {
       containers = await listContainers();
-    } catch {
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
       containers = await listContainers();
     }
 
-    syncDetectedStacks(db, server.id, containers);
+    // Manual rows that no container points at by its labels (another spelling of the path, a
+    // symlinked directory, containers from an old Compose): resolve their project on the
+    // server, once per poll, so they can claim that project's containers.
+    const dc = composeCmd(server);
+    const resolved = new Map();
+    const before = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
+    for (const row of rowsNeedingProject(containers, before)) {
+      const r = await resolveRowProject(exec, conn, dc, row);
+      if (r) resolved.set(row.id, r);
+    }
+
+    syncDetectedStacks(db, server.id, containers, resolved);
     const rows = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
-    const { stacks, standalone } = groupContainers(containers, rows, { note: (name) => getNote(env, name) });
+    const { stacks, standalone } = groupContainers(containers, rows, { note: (name) => getNote(env, name), resolved });
 
     res.json({ env, stacks, standalone });
   } catch (err) {
