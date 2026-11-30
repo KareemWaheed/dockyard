@@ -29,7 +29,7 @@ export default function EnvPage() {
   const activeName = open?.env === env ? open.container : null;
   const onOpen = (name) => openDrawer(env, name, 'deploy');
   const [selected, setSelected] = useState(() => new Set());
-  const [addTo, setAddTo] = useState(null); // stack index
+  const [addTo, setAddTo] = useState(null); // position in q.data.stacks
   useEffect(() => setSelected(new Set()), [env]);
   const toggleSelect = (name) => setSelected((s) => { const n = new Set(s); n.has(name) ? n.delete(name) : n.add(name); return n; });
   const selectedContainers = flattenEnv(q.data).filter((c) => c.managed && !c.standalone && selected.has(c.name));
@@ -80,7 +80,7 @@ export default function EnvPage() {
             selectable
             selected={selected}
             onToggleSelect={toggleSelect}
-            headerRight={
+            headerRight={canAddService(stack) &&
               <Button size="sm" variant="ghost" aria-label={`Add service to ${stack.name}`} onClick={() => setAddTo(idx)}>
                 <Plus className="size-3.5" /> Add service
               </Button>
@@ -102,7 +102,8 @@ export default function EnvPage() {
       {addTo !== null && q.data?.stacks?.[addTo] && (
         <AddServiceDialog
           env={env}
-          stackIdx={addTo}
+          /* the stack's row index on the server (what add-service addresses), not its place on screen */
+          stackIdx={q.data.stacks[addTo].index ?? addTo}
           stackName={q.data.stacks[addTo].name}
           existing={q.data.stacks[addTo].containers}
           open
@@ -112,6 +113,9 @@ export default function EnvPage() {
     </>
   );
 }
+
+// Add service edits one compose file: not for a multi-file stack or one without a stored row.
+const canAddService = (stack) => stack.index !== null && !stack.path?.includes(',');
 
 function DisabledEnv({ server }) {
   const setEnabled = useSetServerEnabled();

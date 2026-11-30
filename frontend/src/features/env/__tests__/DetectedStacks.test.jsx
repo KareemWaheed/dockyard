@@ -1,0 +1,36 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { screen, within, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import * as api from '@/lib/api';
+import { renderApp } from '@/test/renderApp';
+
+vi.mock('@/lib/api');
+
+const c = (name, stackPath, stackName) => ({ name, serviceName: name, image: `reg/${name}:1`, status: 'running', managed: true, stackPath, stackName });
+beforeEach(() => {
+  vi.resetAllMocks();
+  api.fetchSettingsServers.mockResolvedValue([{ env_key: 'stage' }]);
+  // Row 1 is hidden, so the screen order no longer matches the server's row order.
+  api.fetchContainers.mockResolvedValue({
+    stacks: [
+      { id: 3, index: 2, name: 'beta', path: '/s/beta/dc.yml', auto: true, containers: [c('api', '/s/beta/dc.yml', 'beta')] },
+      { id: 4, index: 3, name: 'app', path: '/s/app/dc.yml,/s/app/dc.prod.yml', auto: true, containers: [c('web', '/s/app/dc.yml,/s/app/dc.prod.yml', 'app')] },
+    ],
+    standalone: [],
+  });
+  api.addService.mockResolvedValue({ ok: true });
+});
+
+describe('detected stacks', () => {
+  it('adds a service by the stack row index, and not to a multi-file stack', async () => {
+    renderApp('/env/stage');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Add service to beta' }));
+    expect(screen.queryByRole('button', { name: 'Add service to app' })).toBeNull();
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText('Service name'), 'cache');
+    await user.type(within(dialog).getByLabelText('Image'), 'redis:7');
+    await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
+    await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 2, expect.objectContaining({ name: 'cache' })));
+  });
+});
