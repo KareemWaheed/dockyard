@@ -29,5 +29,9 @@ const tick = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.notStrictEqual(stackLockKey('stage', '/srv/a/docker-compose.yml'), stackLockKey('prod', '/srv/a/docker-compose.yml'));
   assert.notStrictEqual(stackLockKey('stage', '/srv/a/docker-compose.yml'), stackLockKey('stage', '/srv/b/docker-compose.yml'));
 
+  for (const alias of ['/opt/app//dc.yml', '/opt/app/./dc.yml', '/opt/x/../app/dc.yml']) {
+    assert.strictEqual(stackLockKey('stage', alias), stackLockKey('stage', '/opt/app/dc.yml'), alias);
+  }
+
   console.log('stack-lock tests passed');
 })().catch((err) => { console.error(err); process.exit(1); });

@@ -23,7 +23,8 @@ async function withStackLock(key, fn) {
 // The compose file and the .env next to it belong to the stack directory, so two compose
 // files in one directory (sharing a .env) share a lock.
 function stackLockKey(env, stackPath) {
-  return `${env}\0${path.dirname(stackPath)}`;
+  // normalize: `/opt/app//dc.yml` and `/opt/app/./dc.yml` are the same stack as `/opt/app/dc.yml`.
+  return `${env}\0${path.dirname(path.normalize(stackPath))}`;
 }
 
 module.exports = { withStackLock, stackLockKey };
