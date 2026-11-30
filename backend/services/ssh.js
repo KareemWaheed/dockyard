@@ -143,23 +143,21 @@ async function readFile(conn, remotePath) {
 
 // The content goes over the channel's stdin, never into the command line: a command line is
 // visible to every user of the server (ps, /proc/<pid>/cmdline), and files can hold secrets.
-// It is written to a temp file (mktemp: mode 600) in the target's directory and moved over the
-// target only after all of stdin arrived, so a dropped connection never leaves the file empty or
-// cut short. The target's mode is copied to the temp file first (a 600 .env stays 600), and a
-// symlinked target is resolved so the link keeps pointing where it did.
-function writeFileCommand(remotePath) {
+// It first lands in a private temp file (mktemp: mode 600, in $TMPDIR, no write access to the
+// target's directory needed); only when its byte count equals what was sent is it copied into the
+// target IN PLACE (`cat tmp > target`). So a dropped connection never leaves the target empty or
+// cut short, and the target keeps its inode, owner, group, mode, hard links and bind mounts; a
+// symlinked target is written through. POSIX tools only (mktemp, cat, wc).
+function writeFileCommand(remotePath, byteLength) {
   const p = shellQuote(remotePath);
-  return [
-    `t=$(readlink -f -- ${p} 2>/dev/null || printf '%s' ${p})`,
-    'tmp=$(mktemp "$(dirname -- "$t")/.dockyard.XXXXXX")',
-    'cat > "$tmp"',
-    '{ [ ! -e "$t" ] || chmod --reference="$t" "$tmp"; }',
-    'mv -f -- "$tmp" "$t"',
-  ].join(' && ') + ' || { rm -f -- "$tmp"; exit 1; }';
+  const n = Number(byteLength);
+  if (!Number.isInteger(n) || n < 0) throw new Error('writeFileCommand needs the content byte length');
+  return `tmp=$(mktemp) || exit 1; cat > "$tmp" && [ "$(wc -c < "$tmp" | tr -d ' ')" = '${n}' ] && cat "$tmp" > ${p}; rc=$?; rm -f -- "$tmp"; exit $rc`;
 }
 
 async function writeFile(conn, remotePath, content) {
-  await exec(conn, writeFileCommand(remotePath), { input: Buffer.from(content) });
+  const input = Buffer.from(content);
+  await exec(conn, writeFileCommand(remotePath, input.length), { input });
 }
 
 function disconnect(env) {

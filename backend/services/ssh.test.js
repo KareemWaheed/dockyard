@@ -137,7 +137,7 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
     });
     const secret = "DB_PASSWORD='p$ss #1 ✓'\n";
     await writeFile(writer(), "/srv/app/it's/.env", secret);
-    assert.deepStrictEqual(seen, [{ command: writeFileCommand("/srv/app/it's/.env"), input: secret }]);
+    assert.deepStrictEqual(seen, [{ command: writeFileCommand("/srv/app/it's/.env", Buffer.byteLength(secret)), input: secret }]);
     assert.ok(seen[0].command.includes("'/srv/app/it'\\''s/.env'"), 'path shell-quoted');
     assert.ok(!seen[0].command.includes('p$ss') && !seen[0].command.includes(Buffer.from(secret).toString('base64')), 'content not in argv');
     await assert.rejects(writeFile(writer(1), '/x', 'y'), (err) => err.exitCode === 1 && /Permission denied/.test(err.message));
@@ -152,7 +152,7 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
       const os = require('os');
       const pathMod = require('path');
       const dir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'dockyard-write-')).replace(/\\/g, '/');
-      const run = (target, input) => spawnSync('sh', ['-c', writeFileCommand(target)], { input, encoding: 'utf8' });
+      const run = (target, input, len = Buffer.byteLength(input)) => spawnSync('sh', ['-c', writeFileCommand(target, len)], { input, encoding: 'utf8' });
       try {
         fs.writeFileSync(`${dir}/.env`, 'OLD=1\n');
         fs.chmodSync(`${dir}/.env`, 0o600);
@@ -160,7 +160,10 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
         assert.strictEqual(out.status, 0, out.stderr);
         assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n");
         if (process.platform !== 'win32') assert.strictEqual(fs.statSync(`${dir}/.env`).mode & 0o777, 0o600, 'mode kept');
-        assert.deepStrictEqual(fs.readdirSync(dir).filter((f) => f.startsWith('.dockyard.')), [], 'no temp file left');
+        // a short read (connection dropped: fewer bytes than announced) leaves the target untouched
+        out = run(`${dir}/.env`, 'PART', 99);
+        assert.notStrictEqual(out.status, 0, 'refused when the byte count does not match');
+        assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n", 'target unchanged');
         let linked = false;
         try { fs.writeFileSync(`${dir}/real.env`, 'A=1\n'); fs.symlinkSync(`${dir}/real.env`, `${dir}/link.env`); linked = fs.lstatSync(`${dir}/link.env`).isSymbolicLink(); } catch { /* no symlinks here */ }
         if (linked) {
