@@ -216,7 +216,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
       return res.json({ ok: true, preview: { yaml: p.block, env: p.envLines, note: joinNotes(p.note, modeNote(mode, false)), snapshot: `${p.snapshot}.${request}` } });
     }
     let note = null;
-    await withStackLock(stackLockKey(env, stack.path), async () => {
+    const create = () => withStackLock(stackLockKey(env, stack.path), async () => {
       const p = await plan();
       if (snapshot !== undefined && snapshot.split('.')[0] !== p.snapshot) {
         throw new Error("The stack's files changed since the preview; nothing was written. Preview again");
@@ -250,6 +250,10 @@ router.post('/:env/:stackIdx', async (req, res) => {
         throw err;
       }
     });
+    // Traefik router names are global on the host, so the router check and the deploy that adds
+    // the router must not overlap with another stack's: a per-server lock, always taken outside
+    // the stack lock (one fixed order, so two requests never wait on each other's lock).
+    await (def.traefik ? withStackLock(`${env}\0traefik-routers`, create) : create());
     res.json(note ? { ok: true, note } : { ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });

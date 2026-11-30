@@ -22,6 +22,7 @@ require.cache[require.resolve('../services/ssh')] = {
     exec: async (_c, cmd) => {
       calls.exec.push(cmd);
       calls.ops.push(`exec ${cmd}`);
+      if (calls.onExec) await calls.onExec(cmd);
       // working_dir of a detected project's containers
       const wd = /^docker ps -a --filter 'label=com\.docker\.compose\.project=(.+?)' --format /.exec(cmd);
       if (wd) return (calls.workdirs[wd[1]] || []).join('\n');
@@ -443,6 +444,27 @@ server.listen(0, async () => {
     res = await post(port, { ...routed, name: 'hostclash', dryRun: true });
     assert.match((await res.json()).error, /probably left by an earlier attempt.*docker rm hostclash/);
     calls.hostLabels = '';
+
+    // two stacks in different directories create the same Traefik router at once: the host-wide
+    // check and the deploy run under one per-server lock, so the second sees the first's container
+    const OTHER = '/srv/other/docker-compose.yml';
+    const otherId = db.prepare('SELECT id FROM compose_stacks WHERE path = ?').get(OTHER).id;
+    files[OTHER] = 'services:\n  web:\n    image: w:1\n';
+    const raceSvc = { name: 'race', image: 'reg/race:1', traefik: { hosts: 'race.example.com', port: 80 } };
+    calls.onExec = async (cmd) => {
+      const up = / up -d '(.+)'$/.exec(cmd);
+      if (!up) return;
+      await new Promise((r) => setTimeout(r, 50)); // a slow `up`: the other request runs meanwhile
+      calls.hostLabels += `${up[1]}\ttraefik.http.routers.${up[1]}.rule=Host(\`race.example.com\`)\n`;
+    };
+    const raced = await Promise.all([post(port, raceSvc), postTo(port, `id:${otherId}`, raceSvc)]);
+    calls.onExec = undefined;
+    calls.hostLabels = '';
+    const outcomes = await Promise.all(raced.map(async (r) => ({ status: r.status, body: await r.json() })));
+    assert.deepStrictEqual(outcomes.map((o) => o.status).sort(), [200, 500], JSON.stringify(outcomes));
+    assert.match(outcomes.find((o) => o.status === 500).body.error, /Traefik router race is already used by container race on this server/);
+    const raceIn = [STACK, OTHER].filter((f) => yaml.load(files[f]).services.race);
+    assert.strictEqual(raceIn.length, 1, 'the router is added to one stack only');
 
     // the working-dir lookup reads one label with `.Label` (`index .Labels` fails in docker ps)
     assert.ok(!calls.exec.some((c) => c.includes('index .Labels')), 'no index .Labels template');
