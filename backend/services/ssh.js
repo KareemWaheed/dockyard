@@ -147,12 +147,23 @@ async function readFile(conn, remotePath) {
 // target's directory needed); only when its byte count equals what was sent is it copied into the
 // target IN PLACE (`cat tmp > target`). So a dropped connection never leaves the target empty or
 // cut short, and the target keeps its inode, owner, group, mode, hard links and bind mounts; a
-// symlinked target is written through. POSIX tools only (mktemp, cat, wc).
+// symlinked target is written through. Before the in-place copy the current target is saved to a
+// second private temp file; if the copy itself fails part-way (e.g. disk full), that saved copy is
+// put back, so the target is never left half-written. POSIX tools only (mktemp, cat, wc, tr).
 function writeFileCommand(remotePath, byteLength) {
   const p = shellQuote(remotePath);
   const n = Number(byteLength);
   if (!Number.isInteger(n) || n < 0) throw new Error('writeFileCommand needs the content byte length');
-  return `tmp=$(mktemp) || exit 1; cat > "$tmp" && { [ "$(wc -c < "$tmp" | tr -d ' ')" = '${n}' ] || { echo "short write: received a different size than the ${n} bytes sent; the file was not changed" >&2; false; }; } && cat "$tmp" > ${p}; rc=$?; rm -f -- "$tmp"; exit $rc`;
+  return [
+    'tmp=$(mktemp) || exit 1',
+    'bak=$(mktemp) || { rm -f -- "$tmp"; exit 1; }',
+    'cleanup() { rm -f -- "$tmp" "$bak"; }',
+    `if ! cat > "$tmp"; then cleanup; exit 1; fi`,
+    `if [ "$(wc -c < "$tmp" | tr -d ' ')" != '${n}' ]; then echo "short write: received a different size than the ${n} bytes sent; the file was not changed" >&2; cleanup; exit 1; fi`,
+    `had=0; if [ -e ${p} ]; then cat ${p} > "$bak" || { echo "could not save the current file before writing; it was not changed" >&2; cleanup; exit 1; }; had=1; fi`,
+    `if ! cat "$tmp" > ${p}; then echo "writing failed part-way; restoring the previous content" >&2; if [ "$had" = 1 ]; then cat "$bak" > ${p}; else rm -f -- ${p}; fi; cleanup; exit 1; fi`,
+    'cleanup; exit 0',
+  ].join('; ');
 }
 
 async function writeFile(conn, remotePath, content) {
