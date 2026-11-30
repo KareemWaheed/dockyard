@@ -1,8 +1,10 @@
 const yaml = require('js-yaml');
 const YAML = require('yaml');
 
+// 'env' when the tag is a variable (the .env file holds it), else 'compose' (the tag is
+// literal text in the compose file, even if the registry or name use variables).
 function detectMode(imageLine) {
-  return /\$\{[^}]+\}/.test(imageLine) ? 'env' : 'compose';
+  return extractTagVarName(imageLine) ? 'env' : 'compose';
 }
 
 // ${VAR}, ${VAR:-default}, ${VAR-default}, ${VAR:?err}, ${VAR?err}, ${VAR:+alt}, ${VAR+alt}
@@ -13,6 +15,34 @@ function extractVarName(imageLine) {
   const matches = [...String(imageLine).matchAll(VAR_REF_RE)];
   if (!matches.length) return null;
   return matches[matches.length - 1][1];
+}
+
+// The variable that holds the image tag: the image must end with `:${VAR}` or a
+// modifier form like `:${VAR:-default}` (the default may itself contain ':' or ${...}).
+// null when the tag is literal, e.g. `${REGISTRY}/app:1.2`, or there is no tag.
+function extractTagVarName(imageLine) {
+  const s = String(imageLine);
+  if (!s.endsWith('}')) return null;
+  let depth = 0;
+  for (let i = s.length - 1; i >= 0; i--) {
+    if (s[i] === '}') depth++;
+    else if (s[i] === '{' && --depth === 0) {
+      if (s[i - 1] !== '$' || s[i - 2] !== ':') return null;
+      const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-?+][\s\S]*)?\}$/.exec(s.slice(i - 1));
+      return m ? m[1] : null;
+    }
+  }
+  return null;
+}
+
+// Index of the ':' before a literal tag, or -1: the last ':' must come after the last '/'
+// (else it is a registry port) and the tag must not contain a variable reference.
+function literalTagColon(imageLine) {
+  const image = String(imageLine);
+  const idx = image.lastIndexOf(':');
+  if (idx === -1 || idx < image.lastIndexOf('/')) return -1;
+  const tag = image.slice(idx + 1);
+  return tag && !/[${}]/.test(tag) ? idx : -1;
 }
 
 // The variable name when the whole value is a single ${VAR...} reference, else null.
@@ -127,8 +157,8 @@ function updateImageInCompose(composeContent, serviceName, newTag) {
   if (YAML.isAlias(node)) throw new Error(`image of ${serviceName} is a YAML alias; edit the anchored definition instead`);
   const currentImage = YAML.isScalar(node) ? node.value : undefined;
   if (typeof currentImage !== 'string') throw new Error(`Cannot parse image line: ${currentImage}`);
-  const colonIdx = currentImage.lastIndexOf(':');
-  if (colonIdx === -1) throw new Error(`Cannot parse image line: ${currentImage}`);
+  const colonIdx = literalTagColon(currentImage);
+  if (colonIdx === -1) throw new Error(`Cannot find a tag to replace in image ${currentImage}; edit it by hand`);
   return replaceScalar(composeContent, doc, node, currentImage.slice(0, colonIdx + 1) + newTag, service.flow);
 }
 
@@ -325,6 +355,8 @@ function applyEnvChanges(composeContent, envContent, serviceName, changes) {
 module.exports = {
   detectMode,
   extractVarName,
+  extractTagVarName,
+  literalTagColon,
   parseEnvFile,
   stringifyEnvFile,
   updateImageInCompose,

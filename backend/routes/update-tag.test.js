@@ -81,6 +81,41 @@ server.listen(0, async () => {
     const hist = db.prepare("SELECT old_tag FROM deploy_history WHERE action = 'update-tag' ORDER BY id DESC LIMIT 1").get();
     assert.strictEqual(hist.old_tag, '1.0', 'old tag read from .env');
 
+    // tag variable: only the variable in the tag position is written to .env
+    for (const [image, varName] of [['${IMAGE_HOST}/x:${TAG}', 'TAG'], ['repo:${TAG:-latest}', 'TAG'], ['${REG:-host:5000}/app:${TAG}', 'TAG']]) {
+      const compose = `services:\n  web:\n    image: "${image}"\n`;
+      files['/srv/app/docker-compose.yml'] = compose;
+      files['/srv/app/.env'] = 'IMAGE_HOST=h\nREG=r\nTAG=1.0\n';
+      calls.writes.length = 0;
+      const rv = await post(port, { ...base, newTag: '3.0' });
+      assert.strictEqual(rv.status, 200, `${image}: ${await rv.text()}`);
+      assert.deepStrictEqual(calls.writes, ['/srv/app/.env'], `${image}: only .env written`);
+      assert.strictEqual(files['/srv/app/.env'], `IMAGE_HOST=h\nREG=r\n${varName}=3.0\n`, `${image}: only ${varName} changed`);
+      assert.strictEqual(files['/srv/app/docker-compose.yml'], compose, `${image}: compose untouched`);
+    }
+
+    // variables only in the registry, literal tag: the compose file's tag changes, REGISTRY stays
+    files['/srv/app/docker-compose.yml'] = 'services:\n  web:\n    image: ${REGISTRY}/app:1.2\n';
+    files['/srv/app/.env'] = 'REGISTRY=r.example:5000\n';
+    calls.writes.length = 0;
+    let rl = await post(port, { ...base, newTag: '1.3' });
+    assert.strictEqual(rl.status, 200, await rl.text());
+    assert.deepStrictEqual(calls.writes, ['/srv/app/docker-compose.yml']);
+    assert.strictEqual(files['/srv/app/docker-compose.yml'], 'services:\n  web:\n    image: ${REGISTRY}/app:1.3\n');
+    assert.strictEqual(files['/srv/app/.env'], 'REGISTRY=r.example:5000\n', 'REGISTRY untouched');
+
+    // no tag at all: refused, nothing written
+    for (const image of ['${REG:-host:5000}/app', 'host:5000/app', 'app']) {
+      const compose = `services:\n  web:\n    image: "${image}"\n`;
+      files['/srv/app/docker-compose.yml'] = compose;
+      calls.writes.length = 0;
+      rl = await post(port, { ...base, newTag: '1.3' });
+      assert.strictEqual(rl.status, 500, `${image}: refused`);
+      assert.match((await rl.json()).error, /Cannot find a tag to replace/, `${image}: error`);
+      assert.deepStrictEqual(calls.writes, [], `${image}: nothing written`);
+      assert.strictEqual(files['/srv/app/docker-compose.yml'], compose);
+    }
+
     // literal tag: config -q or up fails -> compose file restored, error returned
     const literal = 'services:\n  web:\n    image: app:1 # pinned\n';
     for (const failOn of ['config -q', ' up -d ']) {
