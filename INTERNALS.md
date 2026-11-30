@@ -174,7 +174,7 @@ echo '<base64_encoded_content>' | base64 -d > "/path/to/.env"
 docker compose -f "/path/to/docker-compose.yml" up -d --pull always --force-recreate "service-name"
 ```
 
-The mode (hardcoded vs env-variable) is detected automatically by checking if the image line contains `${...}`.
+The mode is detected from the tag itself: Case B only when the image ends with a variable reference after the last `:` (`:${TAG}`, `:${TAG:-latest}`, ...). An image like `${REGISTRY}/app:1.2` has a literal tag, so Case A edits `1.2` in the compose file and leaves `REGISTRY` alone. An image with no tag (`host:5000/app`) is refused.
 
 After success: the old and new tag are saved to deploy history, and a notification is sent if configured.
 
@@ -188,7 +188,8 @@ Opens the env panel. On save:
 
 ```bash
 cat "/path/to/docker-compose.yml"
-# Backend edits KEY=VALUE in place (or appends it); comments and anchors in the file are kept
+# Backend edits KEY=VALUE in place (or appends it); comments and anchors in the file are kept.
+# An entry that is a YAML alias or inherited through '<<' is refused (not edited): change the anchored definition by hand.
 echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
 docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 ```
@@ -204,7 +205,7 @@ docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 
 > Files are always written via `base64 -d` pipe to avoid shell quoting issues with special characters.
 
-> **Validate and roll back (Update Tag, Update Env, Managed toggle):** after writing, the backend runs `docker compose -f "/path/to/docker-compose.yml" config -q` before `up`. If that check or `up` fails, the files it wrote get their previous content back (a `.env` it created is removed) and the error is returned. A `.env` that cannot be read for any reason other than "No such file" aborts the action before anything is written.
+> **Validate and roll back (Update Tag, Update Env, Managed toggle, Add Service):** after writing, the backend runs `docker compose -f "/path/to/docker-compose.yml" config -q` before `up`. If that check or `up` fails, the files it wrote get their previous content back (a `.env` it created is removed) and the error is returned. A file whose content is no longer what this action wrote (another action changed it meanwhile) is left as is, and the error names it. Only files are rolled back: containers that `up` already recreated before it failed keep the new settings, so check the running stack. A `.env` that cannot be read for any reason other than "No such file" aborts the action before anything is written.
 
 ---
 
@@ -286,9 +287,14 @@ cat "/path/to/docker-compose.yml"
 #    New services get label: com.dockyard.managed=true
 echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
 
-# 3. Start the new service
+# 3. Check the whole file before starting anything
+docker compose -f "/path/to/docker-compose.yml" config -q
+
+# 4. Start the new service
 docker compose -f "/path/to/docker-compose.yml" up -d "new-service-name"
 ```
+
+If the check or `up` fails, the compose file gets its previous content back and the error is returned (see **Validate and roll back** under Update Environment Variable).
 
 ---
 
