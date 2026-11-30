@@ -187,6 +187,12 @@ server.listen(0, async () => {
     calls.length = 0;
     await json('/containers/stage/nginx2/stop', 'POST', { stackPath: INFRA, stackId: second.id, serviceName: 'nginx' });
     assert.ok(calls.includes(`docker compose -p 'infra' -f '${INFRA}' stop 'nginx'`), calls.join('\n'));
+    // a stale stackId (row gone, or another path) is refused, never resolved to another row's -p
+    calls.length = 0;
+    const stale = await json('/containers/stage/nginx2/stop', 'POST', { stackPath: INFRA, stackId: 999999, serviceName: 'nginx' });
+    assert.strictEqual(stale.status, 409);
+    assert.match(stale.body.error, /changed since the page loaded/);
+    assert.strictEqual(calls.length, 0, 'nothing runs for a stale stack id');
     mode.extra = null;
     calls.length = 0;
     await json('/containers/stage/beta-web/restart', 'POST', { stackPath: BETA, serviceName: 'web' });

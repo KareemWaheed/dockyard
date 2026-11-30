@@ -15,22 +15,33 @@ router.param('env', rejectDisabledEnv);
 
 const firstLine = (text) => String(text || '').trim().split('\n')[0];
 
-// One manual stack's `compose ps` (as before stack detection). A failure without an exit code
-// (channel could not open, timeout) is retried once. Returns { list } or
-// { error, exitCode }: `error` is the first line only (the full text goes to the server log).
+// The line that explains a failed command: the first non-empty line that is not a Compose warning
+// (Compose prints warnings such as "`version` is obsolete" before the real error).
+const errorLine = (text) => {
+  const lines = String(text || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  return lines.find((l) => !/level=warn|^WARN\[/i.test(l)) || lines[0] || '';
+};
+
+// The dashboard poll must not inherit the 15-minute deploy limit of `exec`.
+const POLL_PS_TIMEOUT_MS = 30000;
+
+// One manual stack's `compose ps` (as before stack detection). A channel that could not open
+// (no exit code, not a timeout) is retried once; a timeout is not retried. Returns { list } or
+// { error, exitCode }: `error` is one line only (the full text goes to the server log).
 async function manualPs(conn, dc, row) {
   const cmd = `${dc} -f ${shellQuote(row.path)} ps --all --format json`;
   let err;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      return { list: parseComposePs(await exec(conn, cmd)) };
+      return { list: parseComposePs(await exec(conn, cmd, { timeoutMs: POLL_PS_TIMEOUT_MS })) };
     } catch (e) {
       err = e;
-      if (e.exitCode != null) break;
+      if (e.exitCode != null || e.timedOut) break;
     }
   }
   console.error(`compose ps failed for stack ${row.id} (${row.path}):`, err.message);
-  return { error: firstLine(err.message), exitCode: err.exitCode ?? null };
+  const detail = err.exitCode != null ? errorLine(String(err.message).replace(/^Command failed \(exit \d+\):\s*/, '')) : '';
+  return { error: detail ? `Command failed (exit ${err.exitCode}): ${detail}` : firstLine(err.message), exitCode: err.exitCode ?? null };
 }
 
 // Every container on the host, inspected in one call. A container that went away after `ps`
