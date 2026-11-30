@@ -32,7 +32,7 @@ require.cache[require.resolve('../services/ssh')] = {
       if (probe) {
         if (calls.onProbeOpts) calls.onProbeOpts(probe[1], opts);
         if (calls.beforeProbe) calls.beforeProbe(probe[1]);
-        if ((calls.unreadable || []).includes(probe[1])) throw Object.assign(new Error('Command failed (exit 1): cat: Permission denied'), { exitCode: 1 });
+        if ((calls.unreadable || []).includes(probe[1])) throw Object.assign(new Error('Command failed (exit 1): cat: Permission denied'), { exitCode: 1, stderr: 'cat: Permission denied', stdout: 'SECRET=leak' });
         // a symlink to a missing file: readOptionalFile's exit 5
         if (calls.dangling.includes(probe[1])) throw Object.assign(new Error('Command failed (exit 5): '), { exitCode: 5 });
         if (probe[1] in files) return files[probe[1]];
@@ -507,11 +507,12 @@ server.listen(0, async () => {
     res = await post(port, { ...routed, name: 'fresh', dryRun: true });
     assert.strictEqual(res.status, 200);
     let note = (await res.json()).preview.note;
-    assert.match(note, /Could not read \/srv\/gone\/docker-compose\.yml \(.*Permission denied\); could not parse \/srv\/third\/docker-compose\.yml, so Traefik router fresh was not checked there; check by hand that no service in them declares it\./);
+    assert.match(note, /Could not read \/srv\/gone\/docker-compose\.yml \(.*Permission denied\); could not parse \/srv\/third\/docker-compose\.yml \(invalid YAML\), so Traefik router fresh was not checked there; check by hand that no service in them declares it\./);
+    assert.ok(!/SECRET=leak/.test(note), "the note never shows command stdout (file content)");
     // ... and the note reaches Create's answer too, not only the preview
     res = await post(port, { ...routed, name: 'fresh' });
     assert.strictEqual(res.status, 200);
-    assert.match((await res.json()).note, /could not parse \/srv\/third\/docker-compose\.yml, so Traefik router fresh was not checked there/);
+    assert.match((await res.json()).note, /could not parse \/srv\/third\/docker-compose\.yml \(invalid YAML\), so Traefik router fresh was not checked there/);
     calls.unreadable = [];
     // a timeout or a broken channel is not "unreadable": the action fails instead of skipping the file
     calls.beforeProbe = (p) => { if (p === THIRD) throw Object.assign(new Error('Command timed out after 30s and was abandoned; check the server'), { timedOut: true }); };
@@ -535,8 +536,28 @@ server.listen(0, async () => {
     files[THIRD] = `${lol.join('\n')}\nservices:\n  t:\n    image: t:1\n`;
     res = await post(port, { ...routed, name: 'fresh5', dryRun: true });
     assert.strictEqual(res.status, 200);
-    assert.match((await res.json()).preview.note, /could not parse \/srv\/third\/docker-compose\.yml/);
+    assert.match((await res.json()).preview.note, /could not parse \/srv\/third\/docker-compose\.yml \(too many YAML aliases\)/);
+    // a large ordinary stack (many services sharing anchors) is still read and checked
+    const big = ['x-log: &log {driver: json-file}', 'x-d: &d {restart: always, logging: *log}', 'services:'];
+    for (let i = 0; i < 150; i++) big.push(`  s${i}:\n    <<: *d\n    image: s:${i}`);
+    big.push('  bigrt:\n    image: b:1\n    labels: ["traefik.http.routers.bigrt.rule=Host(`b.example.com`)"]');
+    files[THIRD] = `${big.join('\n')}\n`;
+    res = await post(port, { ...routed, name: 'bigrt', dryRun: true });
+    assert.match((await res.json()).error, /Traefik router bigrt is already used by service bigrt of \/srv\/third\/docker-compose\.yml/);
     files[THIRD] = 'services:\n  t:\n    image: t:1\n';
+    // a same-directory file that cannot be read does not block a routed create that writes nothing
+    // to .env (it is only needed for the router check): skipped and noted
+    const SIBX = '/srv/app/unreadable.yml';
+    const sibxRow = db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'SibX', ?)").run(sid, SIBX).lastInsertRowid;
+    calls.unreadable = [SIBX];
+    res = await post(port, { name: 'noenv', image: 'n:1', traefik: { hosts: 'n.example.com', port: 80 }, dryRun: true });
+    assert.strictEqual(res.status, 200);
+    assert.match((await res.json()).preview.note, /Could not read \/srv\/app\/unreadable\.yml \(exit 1: cat: Permission denied\)/);
+    // ... but blocks one that writes to .env (its variables matter)
+    res = await post(port, { name: 'withenv', image: 'n', tag: '1', traefik: { hosts: 'n.example.com', port: 80 }, dryRun: true });
+    assert.match((await res.json()).error, /Cannot read \/srv\/app\/unreadable\.yml, which shares this stack's \.env/);
+    calls.unreadable = [];
+    db.prepare('DELETE FROM compose_stacks WHERE id = ?').run(sibxRow);
     // this stack's own file registered under another env row is not "another stack"
     const ownRow = db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'OwnTwice', ?)").run(sid2, STACK).lastInsertRowid;
     res = await post(port, { ...routed, name: 'web', dryRun: true });

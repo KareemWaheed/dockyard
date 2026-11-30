@@ -141,17 +141,16 @@ function refuseRouterInUse(files, router) {
 
 // The compose files of the host's other stacks ({ path, content }): a service there that declares
 // the router through its labels claims it too, even while it has no container (never started,
-// brought down, or its start timed out). Returns { skipped }: the paths that could not be parsed.
+// brought down, or its start timed out). Returns { skipped: [{ path, reason }] }: files not parsed.
 function refuseRouterInOtherStacks(files, router) {
   const skipped = [];
   for (const f of files) {
     let parsed;
     try {
-      // Any file on the host lands here: aliases are bounded so a hostile or broken file cannot
-      // expand without limit (a "billion laughs" file throws and is skipped).
-      parsed = { ...f, doc: parseComposeDoc(f.content).toJS({ maxAliasCount: 100 }) || {} };
-    } catch {
-      skipped.push(f.path);
+      // Any file on the host lands here: aliases are bounded (MAX_ALIASES).
+      parsed = { ...f, doc: parseComposeDoc(f.content).toJS({ maxAliasCount: MAX_ALIASES }) || {} };
+    } catch (err) {
+      skipped.push({ path: f.path, reason: /alias/i.test(err.message) ? 'too many YAML aliases' : 'invalid YAML' });
       continue;
     }
     for (const [svcName, svc] of servicesOf(parsed)) {
@@ -179,10 +178,15 @@ function bareNames(collection) {
   return [];
 }
 
+// Alias expansions allowed in a file Dockyard did not choose to edit (another stack's, or one
+// sharing the .env): enough for real stacks (yaml counts uses x each anchor's own aliases), but
+// a "billion laughs" file throws instead of stalling the backend.
+const MAX_ALIASES = 10000;
+
 // The compose files that share the stack's .env: the stack's own (first) and every other one
 // in the same directory, as { path, content }, parsed once.
 function parseFiles(files) {
-  return files.map((f) => ({ ...f, doc: composeToJS(parseComposeDoc(f.content)) || {} }));
+  return files.map((f, i) => ({ ...f, doc: (i === 0 ? composeToJS(parseComposeDoc(f.content)) : parseComposeDoc(f.content).toJS({ maxAliasCount: MAX_ALIASES })) || {} }));
 }
 function servicesOf(file) {
   const services = file.doc.services;

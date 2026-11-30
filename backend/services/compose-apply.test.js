@@ -176,9 +176,18 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
       { path: ENV, previous: 'T=1\n', next: 'T=2\n' },
       { path: STACK, previous: 'old', next: 'new' },
     ] }),
-    (err) => /^Write outcome unknown: writing \/srv\/sso\/docker-compose\.yml did not answer in time, so nothing was restored\. Check \/srv\/sso\/\.env and \/srv\/sso\/docker-compose\.yml by hand/.test(err.message),
+    (err) => /^Write outcome unknown: writing \/srv\/sso\/docker-compose\.yml did not answer in time; it was left as it is, check it by hand .*The previous files were restored\./.test(err.message),
   );
-  assert.strictEqual(r.files[ENV], 'T=2\n', 'nothing restored');
+  assert.strictEqual(r.files[ENV], 'T=1\n', 'the file written before it is restored');
+  assert.strictEqual(r.files[STACK], 'old', 'the timed-out one is not touched by a restore');
+  assert.ok(!r.log.includes(`write ${STACK}`), 'no restore write to the timed-out file');
+  // the permission step (touch/chmod) timing out sends no content: restored as for any failure
+  r = fakeRemote({ [STACK]: 'old' }, { failOn: [{ match: 'touch ', message: 'Command timed out after 900s and was abandoned; check the server', props: { timedOut: true } }] });
+  await assert.rejects(
+    applyComposeChange(r.ssh, { ...base, files: [{ path: STACK, previous: 'old', next: 'new' }, { path: ENV, previous: null, next: 'A=1\n', createMode: '600' }] }),
+    (err) => /^Writing \/srv\/sso\/\.env failed: Command timed out/.test(err.message),
+  );
+  assert.strictEqual(r.files[STACK], 'old', 'restored');
   assert.ok(!r.log.some((c) => c.includes('config -q')), 'no check or up');
   // readOptionalFile passes exec options through, and keeps the exit code on its own errors
   let seenOpts;

@@ -29,6 +29,8 @@ function hostKey(server) {
 // The compose file and the .env next to it belong to the stack directory, so two compose
 // files in one directory (sharing a .env) share a lock, whichever env row they are under.
 function stackLockKey(server, stackPath) {
+  // A server row, never an env name: a string has no .host and would put every host under one key.
+  if (!server || typeof server !== 'object') throw new TypeError('stackLockKey needs the server row');
   // normalize: `/opt/app//dc.yml` and `/opt/app/./dc.yml` are the same stack as `/opt/app/dc.yml`.
   return `${hostKey(server)}\0${path.dirname(path.normalize(stackPath))}`;
 }

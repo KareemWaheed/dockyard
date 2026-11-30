@@ -217,9 +217,33 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
         assert.strictEqual(fs.readFileSync(`${tmpDir}/${kept[0]}`, 'utf8'), "NEW='x y'\n", 'it holds the previous content');
         fs.writeFileSync(`${dir}/.env`, "NEW='x y'\n");
         fs.rmSync(`${tmpDir}/${kept[0]}`);
+        // a new file whose removal fails: no "previous content" is claimed and no empty backup is kept
+        const failingNew = 'cat() { if [ "$1" = "$tmp" ]; then printf HALF; return 1; fi; command cat "$@"; }; rm() { if [ "$3" = "' + `${dir}/new2.env` + '" ]; then return 1; fi; command rm "$@"; }; ';
+        out = run(`${dir}/new2.env`, 'NEWER=1\n', undefined, failingNew);
+        assert.notStrictEqual(out.status, 0);
+        assert.match(out.stderr, /writing failed part-way and the half-written new file .*new2\.env could not be removed/);
+        assert.doesNotMatch(out.stderr, /kept in/);
+        assert.deepStrictEqual(tmpLeft(), [], 'no empty backup left');
+        fs.rmSync(`${dir}/new2.env`, { force: true });
+        // killed during the copy and the restore fails: the backup is kept and its path is printed
+        const killedBoth = 'cat() { if [ "$1" = "$tmp" ]; then printf HALF; kill -TERM $$; return 0; fi; if [ "$1" = "$bak" ]; then return 1; fi; command cat "$@"; }; ';
+        out = run(`${dir}/.env`, 'NEWER=1\n', undefined, killedBoth);
+        assert.notStrictEqual(out.status, 0);
+        assert.match(out.stderr, /interrupted while writing and restoring the previous content failed too; it is kept in /);
+        const keptOnSignal = tmpLeft();
+        assert.strictEqual(keptOnSignal.length, 1, 'the backup is kept');
+        assert.strictEqual(fs.readFileSync(`${tmpDir}/${keptOnSignal[0]}`, 'utf8'), "NEW='x y'\n");
+        fs.writeFileSync(`${dir}/.env`, "NEW='x y'\n");
+        fs.rmSync(`${tmpDir}/${keptOnSignal[0]}`);
+        // a signal while the failure path restores: the trap restores (copying is still 1), it does not just delete the backup
+        const killedInRestore = 'n=0; cat() { if [ "$1" = "$tmp" ]; then printf HALF; return 1; fi; if [ "$1" = "$bak" ] && [ "$n" = 0 ]; then n=1; kill -TERM $$; fi; command cat "$@"; }; ';
+        out = run(`${dir}/.env`, 'NEWER=1\n', undefined, killedInRestore);
+        assert.notStrictEqual(out.status, 0);
+        assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n", 'restored');
+        assert.deepStrictEqual(tmpLeft(), []);
         // a closed stderr (SIGPIPE) cannot stop the restore: it runs before the message, and PIPE is trapped
         const cmd = writeFileCommand('/t', 1);
-        assert.ok(/ HUP INT TERM PIPE;/.test(cmd), 'PIPE trapped');
+        assert.ok(/trap onsignal HUP INT TERM PIPE;/.test(cmd), 'PIPE trapped');
         assert.ok(cmd.indexOf('if restore; then') < cmd.indexOf('writing failed part-way'), 'restore before the message');
         // a target whose directory does not exist: the copy cannot even open it
         out = run(`${dir}/missing-dir/.env`, 'X=1\n');

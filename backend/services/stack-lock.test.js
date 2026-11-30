@@ -31,6 +31,9 @@ const tick = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.notStrictEqual(stackLockKey(stage, '/srv/a/docker-compose.yml'), stackLockKey(stage, '/srv/b/docker-compose.yml'));
   assert.strictEqual(stackLockKey(stage, '/srv/a/docker-compose.yml'), stackLockKey({ host: ' H1 ' }, '/srv/a/x.yml'), 'another env row on the same host');
 
+  // an env name instead of the server row is refused (a string has no .host: every host would share one key)
+  assert.throws(() => stackLockKey('stage', '/srv/a/docker-compose.yml'), /needs the server row/);
+
   for (const alias of ['/opt/app//dc.yml', '/opt/app/./dc.yml', '/opt/x/../app/dc.yml']) {
     assert.strictEqual(stackLockKey(stage, alias), stackLockKey(stage, '/opt/app/dc.yml'), alias);
   }

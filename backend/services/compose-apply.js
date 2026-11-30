@@ -96,11 +96,16 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
       entry.done = true;
     }
   } catch (err) {
-    const failed = written[written.length - 1].file.path;
-    // The remote write may still be running (sshd does not stop it when the channel closes) and
-    // could land after a restore: nothing is restored, the files need checking by hand.
-    if (err.timedOut) throw new Error(`Write outcome unknown: writing ${failed} did not answer in time, so nothing was restored. Check ${written.map((w) => w.file.path).join(' and ')} by hand. ${err.message}`);
-    throw new Error(`Writing ${failed} failed: ${err.message} ${await restore()}`);
+    const last = written[written.length - 1];
+    // A content write that did not answer may still be running on the server (sshd does not stop
+    // it when the channel closes) and could land after a restore: that one file is left for a
+    // check by hand; the files written before it are restored as usual.
+    if (err.timedOut && last.contentAttempted) {
+      written.pop();
+      const restored = written.length ? ` ${await restore()}` : '';
+      throw new Error(`Write outcome unknown: writing ${last.file.path} did not answer in time; it was left as it is, check it by hand (the write may still land).${restored} ${err.message}`);
+    }
+    throw new Error(`Writing ${last.file.path} failed: ${err.message} ${await restore()}`);
   }
 
   try {

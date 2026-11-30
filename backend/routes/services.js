@@ -14,8 +14,9 @@ const { resolveStackRef, isMultiFile, rowFiles, composeProject } = require('../s
 
 router.param('env', rejectDisabledEnv);
 
-// Reading another stack's compose file for the router check: short, since the host's router lock is held.
-const OTHER_STACK_READ_MS = 30 * 1000;
+// Reading the files of the directory and of other stacks while the locks are held: short, so a hung
+// mount cannot hold the host's router lock for long (the stack's own files use the default).
+const READ_UNDER_LOCK_MS = 30 * 1000;
 
 // The one place a stack is looked up from the URL: `id:<n>`, an absolute path, or an index.
 function findStack(server, stackRef) {
@@ -227,15 +228,17 @@ router.post('/:env/:stackIdx', async (req, res) => {
       // A file the server refused to read (exit code: missing or inaccessible directory, permission
       // denied) is a fact about that file; a timeout or a broken channel is not, and fails the action.
       const refused = (err) => typeof err.exitCode === 'number' && !err.timedOut;
+      // The reason shown in a note: never the command's stdout (that would be file content).
+      const reasonOf = (err) => (err.exitCode === 4 || err.exitCode === 5 ? err.message : `exit ${err.exitCode}${err.stderr ? `: ${err.stderr}` : ''}`);
       const unreadable = []; // { path, reason } skipped for the router check only
       const siblings = [];
       for (const file of sameDirFiles(server, stack)) {
         let content;
         try {
-          content = await readOptionalFile({ exec, readFile }, conn, file);
+          content = await readOptionalFile({ exec, readFile }, conn, file, { timeoutMs: READ_UNDER_LOCK_MS });
         } catch (err) {
           // Only the router check needs it when nothing goes in .env: skipped like other stacks' files.
-          if (!usesEnv && refused(err)) { unreadable.push({ path: file, reason: err.message }); continue; }
+          if (!usesEnv && refused(err)) { unreadable.push({ path: file, reason: reasonOf(err) }); continue; }
           throw new Error(`Cannot read ${file}, which shares this stack's .env, so nothing was written: ${err.message}`);
         }
         if (content !== null) siblings.push({ path: file, content });
@@ -246,18 +249,18 @@ router.post('/:env/:stackIdx', async (req, res) => {
         // Other stacks' files only add to the container check above: one the server refuses to
         // read (a stale row whose directory was removed, another user's directory) or that cannot
         // be parsed is skipped and named in the note, so it cannot block every routed Add Service
-        // on the host. Each read gets 30s: a hung mount must not hold the host's router lock.
+        // on the host. Each read gets 30s (READ_UNDER_LOCK_MS).
         const files = otherStackFiles(server, stack, siblings.map((s) => s.path).concat(unreadable.map((u) => u.path)));
-        const read = await Promise.all(files.map((file) => readOptionalFile({ exec, readFile }, conn, file, { timeoutMs: OTHER_STACK_READ_MS })
+        const read = await Promise.all(files.map((file) => readOptionalFile({ exec, readFile }, conn, file, { timeoutMs: READ_UNDER_LOCK_MS })
           .then((content) => ({ path: file, content }), (err) => {
             if (!refused(err)) throw new Error(`Cannot read ${file} to check Traefik router ${def.name}, so nothing was written: ${err.message}`);
-            unreadable.push({ path: file, reason: err.message });
+            unreadable.push({ path: file, reason: reasonOf(err) });
             return null;
           })));
         const { skipped } = refuseRouterInOtherStacks(read.filter((f) => f && f.content !== null), def.name);
         const notes = [];
         if (unreadable.length) notes.push(`Could not read ${unreadable.map((u) => `${u.path} (${u.reason.replace(/\s+/g, ' ').trim().slice(0, 120)})`).join(', ')}`);
-        if (skipped.length) notes.push(`could not parse ${skipped.join(', ')}`);
+        if (skipped.length) notes.push(`could not parse ${skipped.map((s) => `${s.path} (${s.reason})`).join(', ')}`);
         const count = unreadable.length + skipped.length;
         if (count) routerNote = `${notes.join('; ')}, so Traefik router ${def.name} was not checked there; check by hand that no service in ${count > 1 ? 'them' : 'it'} declares it.`;
       }
@@ -313,7 +316,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
     // the router must not overlap with another stack's: a per-host lock (env rows sharing a host
     // share it), always taken outside the stack lock (one fixed order, so two requests never wait
     // on each other's lock). Its key has two NUL separators, so it can never equal a stack key
-    // (`<env>\0<dir>`; a path has no NUL). It is held through `up`, so the container that carries
+    // (`<host>\0<dir>`; a normalized directory never starts with NUL). It is held through `up`, so the container that carries
     // the router exists before the next request checks.
     await (def.traefik ? withStackLock(`${hostKey(server)}\0\0traefik-routers`, create) : create());
     res.json(note ? { ok: true, note } : { ok: true });
