@@ -43,9 +43,13 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
     setCloneFrom(src);
     const c = existing.find((x) => x.name === src);
     if (!c) return;
-    const { repo, tag } = splitImage(c.image || '');
-    // A digest (repo@sha256:...) is not a tag: leave Tag for the user to fill.
-    update({ repo, tag: (c.image || '').includes('@') ? '' : tag, env: Object.entries(c.env || {}).map(([k, v]) => envRow(k, v)) });
+    // A digest (repo@sha256:... or repo:tag@sha256:...) is not a tag: drop it, then split the rest.
+    // `repo:tag@digest` keeps its tag; a bare `repo@digest` leaves Tag for the user to fill.
+    const image = c.image || '';
+    const beforeDigest = image.includes('@') ? image.slice(0, image.indexOf('@')) : image;
+    const { repo, tag } = splitImage(beforeDigest);
+    const hasTag = beforeDigest.lastIndexOf(':') > beforeDigest.lastIndexOf('/');
+    update({ repo, tag: image.includes('@') && !hasTag ? '' : tag, env: Object.entries(c.env || {}).map(([k, v]) => envRow(k, v)) });
   };
 
   const toggleMiddleware = (m, on) => {

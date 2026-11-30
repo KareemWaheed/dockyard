@@ -23,6 +23,7 @@ const previewResponse = {
 const existing = [
   { name: 'web', image: 'reg.example:5000/web:prod-3', env: { TZ: 'UTC', API_TOKEN: 't' } },
   { name: 'pinned', image: 'reg/pinned@sha256:abc123', env: {} },
+  { name: 'tagpinned', image: 'reg.example:5000/app:1.2@sha256:def456', env: {} },
 ];
 const renderDialog = (props = {}) => {
   const onOpenChange = vi.fn();
@@ -215,6 +216,13 @@ describe('AddServiceDialog', { timeout: 20000 }, () => {
     await user.selectOptions(within(dialog).getByLabelText(/Start from an existing service/), 'pinned');
     expect(within(dialog).getByLabelText('Image repository')).toHaveValue('reg/pinned');
     expect(within(dialog).getByLabelText('Tag')).toHaveValue('');
+  });
+
+  it('keeps the tag and drops the digest for a name:tag@sha256 image', async () => {
+    const { dialog, user } = renderDialog();
+    await user.selectOptions(within(dialog).getByLabelText(/Start from an existing service/), 'tagpinned');
+    expect(within(dialog).getByLabelText('Image repository')).toHaveValue('reg.example:5000/app');
+    expect(within(dialog).getByLabelText('Tag')).toHaveValue('1.2');
   });
 
   it('announces errors as alerts', async () => {
