@@ -48,4 +48,40 @@ for (const value of ['x$$y', "x$'z", 'p$&q', 'a$`b', 'v$1w']) {
 const dollarOut = applyEnvChanges(compose, envFile, 'web', [{ key: 'FROM_FILE', value: 'x$$y' }]);
 assert.strictEqual(dollarOut.env, 'FROM_FILE=x$$y\nOTHER=keep\n');
 
+// KEY=${OTHER}: the referenced variable is the one written to .env (list and map forms).
+const listStyle = [
+  'services:',
+  '  sso:',
+  '    image: sso:1',
+  '    environment:',
+  '      - DB_PASSWORD=${DB_PASSWORD_SSO}',
+  '      - DB_USER=${DB_USER_SSO:-sso}',
+  '      - DB_URL=jdbc:postgresql://${DB_HOST}:5432/${DB_NAME}',
+  '',
+].join('\n');
+const mapStyle = [
+  'services:',
+  '  sso:',
+  '    image: sso:1',
+  '    environment:',
+  '      DB_PASSWORD: ${DB_PASSWORD_SSO}',
+  '      DB_USER: "${DB_USER_SSO:-sso}"',
+  '      DB_URL: jdbc:postgresql://${DB_HOST}:5432/${DB_NAME}',
+  '',
+].join('\n');
+const ssoEnv = 'DB_PASSWORD=shared\nDB_PASSWORD_SSO=old\nDB_USER_SSO=u\n';
+for (const [label, file] of [['list', listStyle], ['map', mapStyle]]) {
+  const r = applyEnvChanges(file, ssoEnv, 'sso', [
+    { key: 'DB_PASSWORD', value: 'n3w' },
+    { key: 'DB_USER', value: 'admin' },
+  ]);
+  assert.strictEqual(r.env, 'DB_PASSWORD=shared\nDB_PASSWORD_SSO=n3w\nDB_USER_SSO=admin\n', `${label}: referenced vars written, DB_PASSWORD untouched`);
+  assert.strictEqual(r.compose, null, `${label}: compose untouched`);
+  assert.throws(
+    () => applyEnvChanges(file, ssoEnv, 'sso', [{ key: 'DB_URL', value: 'x' }]),
+    /several values/,
+    `${label}: a value built from several references is refused`,
+  );
+}
+
 console.log('compose env-changes tests passed');

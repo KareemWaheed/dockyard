@@ -197,7 +197,7 @@ docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 
 ```bash
 cat "/path/to/.env"
-# Backend rewrites KEY=VALUE in the .env file
+# For KEY=${OTHER} the backend rewrites OTHER=VALUE in the .env file (the variable the entry references)
 echo '<base64_encoded_content>' | base64 -d > "/path/to/.env"
 docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 ```

@@ -14,6 +14,13 @@ function extractVarName(imageLine) {
   return matches[matches.length - 1][1];
 }
 
+// The variable name when the whole value is a single ${VAR...} reference, else null.
+const SOLE_VAR_REF_RE = new RegExp(`^${VAR_REF_RE.source}$`);
+function soleVarRef(value) {
+  const m = SOLE_VAR_REF_RE.exec(String(value).trim());
+  return m ? m[1] : null;
+}
+
 function parseEnvFile(content) {
   const vars = {};
   for (const line of content.split('\n')) {
@@ -169,11 +176,18 @@ function applyEnvChanges(composeContent, envContent, serviceName, changes) {
   let composeChanged = false;
   let envChanged = false;
   for (const { key, value } of changes) {
-    const entry = Array.isArray(service.environment)
-      ? service.environment.find((e) => typeof e === 'string' && e.startsWith(`${key}=`))
-      : service.environment?.[key];
-    if (typeof entry === 'string' && entry.includes('${')) {
-      envOut = updateEnvVar(envOut, key, value);
+    let current;
+    if (Array.isArray(service.environment)) {
+      const entry = service.environment.find((e) => typeof e === 'string' && e.startsWith(`${key}=`));
+      current = entry?.slice(key.length + 1);
+    } else {
+      current = service.environment?.[key];
+    }
+    if (typeof current === 'string' && current.includes('${')) {
+      // KEY=${OTHER} is fed by OTHER in .env, so that is the variable to write.
+      const ref = soleVarRef(current);
+      if (!ref) throw new Error(`${key} is built from several values (${current}); edit the .env variables it references instead`);
+      envOut = updateEnvVar(envOut, ref, value);
       envChanged = true;
     } else {
       compose = addEnvVarToCompose(compose, serviceName, key, value);
