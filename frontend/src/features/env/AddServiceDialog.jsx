@@ -29,15 +29,19 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
   const [busy, setBusy] = useState(false);
 
   // Any edit drops the preview: Create only ever sends the body that was previewed.
+  // `patch` is an object, or a function of the current form (so quick successive edits never
+  // build on a stale render-time `form`).
   const update = (patch) => {
     editSeq.current += 1;
-    setForm((f) => ({ ...f, ...patch }));
+    setForm((f) => ({ ...f, ...(typeof patch === 'function' ? patch(f) : patch) }));
     setPreviewed(null);
   };
-  const updateTraefik = (patch) => update({ traefik: { ...form.traefik, ...patch } });
-  const updateRow = (i, patch) => update({ env: form.env.map((r, j) => (j === i ? { ...r, ...patch } : r)) });
+  const updateTraefik = (patch) => update((f) => ({ traefik: { ...f.traefik, ...patch } }));
+  const updateRow = (i, patch) => update((f) => ({
+    env: f.env.map((r, j) => (j === i ? { ...r, ...(typeof patch === 'function' ? patch(r) : patch) } : r)),
+  }));
   // The secret default follows the key until the user flips the checkbox.
-  const setRowKey = (i, key) => updateRow(i, form.env[i].secretTouched ? { key } : { key, secret: isSecretKey(key) });
+  const setRowKey = (i, key) => updateRow(i, (r) => (r.secretTouched ? { key } : { key, secret: isSecretKey(key) }));
 
   const loadClone = (src) => {
     setCloneFrom(src);
@@ -53,9 +57,11 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
   };
 
   const toggleMiddleware = (m, on) => {
-    const set = new Set(form.traefik.middlewares);
-    if (on) set.add(m); else set.delete(m);
-    updateTraefik({ middlewares: MIDDLEWARES.filter((x) => set.has(x)) });
+    update((f) => {
+      const set = new Set(f.traefik.middlewares);
+      if (on) set.add(m); else set.delete(m);
+      return { traefik: { ...f.traefik, middlewares: MIDDLEWARES.filter((x) => set.has(x)) } };
+    });
   };
 
   const runPreview = async () => {
