@@ -11,7 +11,9 @@ const SENSITIVE_FIELDS = ["ssh_password", "ssh_key_content", "ssh_passphrase"];
 
 router.get("/servers", (req, res) => {
   const servers = db.prepare("SELECT * FROM servers").all();
-  const stacks = db.prepare("SELECT * FROM compose_stacks").all();
+  const stacks = db
+    .prepare("SELECT * FROM compose_stacks ORDER BY position IS NULL, position, id")
+    .all();
   const result = servers.map((s) => ({
     ...s,
     ssh_password: decryptField(s.ssh_password),
@@ -72,13 +74,42 @@ router.post("/servers", (req, res) => {
       maintenance_flag_path ?? null,
     );
   const serverId = info.lastInsertRowid;
-  for (const stack of stacks || []) {
-    db.prepare(
-      "INSERT INTO compose_stacks (server_id, name, path, version_info_json) VALUES (?, ?, ?, ?)",
-    ).run(serverId, stack.name, stack.path, JSON.stringify(stack.versionInfo || {}));
-  }
+  upsertStacks(Number(serverId), stacks || []);
   res.json({ id: serverId });
 });
+
+// Saves a server's stack rows from Settings. Rows are updated in place (matched by id, or by
+// path when the payload has no id) so their ids stay stable; rows missing from the payload are
+// deleted; the payload order becomes `position`. A detected (auto) row keeps its path: it is
+// the compose file its containers carry.
+function upsertStacks(serverId, stacks) {
+  const existing = db.prepare("SELECT * FROM compose_stacks WHERE server_id = ?").all(serverId);
+  const byId = new Map(existing.map((r) => [r.id, r]));
+  const update = db.prepare(
+    "UPDATE compose_stacks SET name = ?, path = ?, version_info_json = ?, hidden = ?, position = ? WHERE id = ?",
+  );
+  const insert = db.prepare(
+    "INSERT INTO compose_stacks (server_id, name, path, version_info_json, hidden, position, auto) VALUES (?, ?, ?, ?, ?, ?, 0)",
+  );
+  const remove = db.prepare("DELETE FROM compose_stacks WHERE id = ?");
+  db.transaction(() => {
+    const kept = new Set();
+    stacks.forEach((stack, position) => {
+      const viJson = JSON.stringify(stack.versionInfo || {});
+      const hidden = stack.hidden ? 1 : 0;
+      let row = stack.id != null ? byId.get(Number(stack.id)) : undefined;
+      if (!row && stack.path) row = existing.find((r) => !kept.has(r.id) && r.path === stack.path);
+      if (row && !kept.has(row.id)) {
+        update.run(stack.name || row.name, row.auto ? row.path : stack.path, viJson, hidden, position, row.id);
+        kept.add(row.id);
+      } else {
+        const info = insert.run(serverId, stack.name, stack.path, viJson, hidden, position);
+        kept.add(Number(info.lastInsertRowid));
+      }
+    });
+    for (const r of existing) if (!kept.has(r.id)) remove.run(r.id);
+  })();
+}
 
 router.put("/servers/:id", (req, res) => {
   const { id } = req.params;
@@ -117,15 +148,7 @@ router.put("/servers/:id", (req, res) => {
     maintenance_flag_path ?? null,
     id,
   );
-  // Replace stacks
-  if (stacks !== undefined) {
-    db.prepare("DELETE FROM compose_stacks WHERE server_id = ?").run(id);
-    for (const stack of stacks) {
-      db.prepare(
-        "INSERT INTO compose_stacks (server_id, name, path, version_info_json) VALUES (?, ?, ?, ?)",
-      ).run(id, stack.name, stack.path, JSON.stringify(stack.versionInfo || {}));
-    }
-  }
+  if (stacks !== undefined) upsertStacks(Number(id), stacks);
   // Drop cached SSH connection so next request reconnects
   const server = db.prepare("SELECT env_key FROM servers WHERE id = ?").get(id);
   if (server) disconnect(server.env_key);
