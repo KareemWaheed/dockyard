@@ -204,7 +204,7 @@ cat "/path/to/docker-compose.yml"
 
 # 2. Backend rewrites the image line: myrepo/backend:prod-14
 #    The content goes over stdin, never on the command line
-cat > "/path/to/docker-compose.yml"     # content sent on stdin
+(write) "/path/to/docker-compose.yml"     # content sent on stdin (see "How files are written")
 
 # 3. Pull new image + recreate the container
 docker compose -f "/path/to/docker-compose.yml" up -d --pull always --force-recreate "service-name"
@@ -218,7 +218,7 @@ cat "/path/to/docker-compose.yml"
 cat "/path/to/.env"
 
 # 2. Backend rewrites only the variable in .env: BACKEND_TAG=prod-14
-cat > "/path/to/.env"     # content sent on stdin
+(write) "/path/to/.env"     # content sent on stdin (see "How files are written")
 
 # 3. Pull new image + recreate
 docker compose -f "/path/to/docker-compose.yml" up -d --pull always --force-recreate "service-name"
@@ -241,7 +241,7 @@ cat "/path/to/docker-compose.yml"
 # Backend edits KEY=VALUE in place (or appends it); comments and anchors in the file are kept.
 # A bare `- KEY` entry (or map `KEY:` with no value) is filled by Compose from .env, so it is handled as Case B: KEY is written to .env.
 # The value is literal: every `$` is written as `$$`, so the container gets exactly what was typed.
-cat > "/path/to/docker-compose.yml"     # content sent on stdin
+(write) "/path/to/docker-compose.yml"     # content sent on stdin (see "How files are written")
 docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 ```
 
@@ -253,7 +253,7 @@ cat "/path/to/.env"
 # Plain values ([A-Za-z0-9_./:@,+=%-] only) are written as is; anything else is single-quoted (OTHER='p$ss #1'),
 # which Compose reads literally. If the file sets OTHER more than once, the last line (the one Compose uses) is updated;
 # `export OTHER=...` and `OTHER = ...` lines are recognised.
-cat > "/path/to/.env"     # content sent on stdin
+(write) "/path/to/.env"     # content sent on stdin (see "How files are written")
 docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 ```
 
@@ -265,7 +265,7 @@ docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 - A `.env` variable whose current quoted value continues on the next lines: "VAR spans several lines in .env; edit it by hand".
 - A rewrite that, read back, would change anything other than the edited entry (for example a YAML 1.1 number like `mode: 0440` changing meaning): "Rewriting the compose file would change other settings too; nothing was written."
 
-> Files are always written with `cat > "<path>"` and the content sent on the command's stdin, so it never appears on a command line (where any user of the server could read it with `ps`).
+> **How files are written:** the content is sent on the command's stdin, so it never appears on a command line (where any user of the server could read it with `ps`). It first lands in a private temp file (`mktemp`, mode 600, in `$TMPDIR`); only if its byte count equals what was sent is it copied into the target in place (`cat "$tmp" > "<path>"`), then the temp file is removed. A dropped connection therefore never leaves the target empty or cut short ("short write: ..." error), and the target keeps its owner, group, mode, hard links and bind mounts; a symlinked target is written through. Needs only POSIX tools (`mktemp`, `cat`, `wc`) and a writable `$TMPDIR`.
 
 > **One action per stack at a time:** Update Tag, Update Env, the Managed toggle and Add Service hold an in-process lock per environment and stack directory (the compose file and its `.env`) from the first read to the end of `up` and any rollback. A second action on the same stack waits for the first to finish instead of working from a stale read. The lock only covers this Dockyard process; edits made by hand on the server meanwhile are not serialised. SSH commands are abandoned after 15 minutes by default ("Command timed out after 900s and was abandoned; check the server"); the check and `up` have their own waits (see the time limits below: 120s and 960s by default). The connection sends keepalives, so a hung `up --pull` cannot hold the lock forever.
 
@@ -370,9 +370,9 @@ chmod 600 "/path/to/.env"
 # 4. Write the compose file with the new service, then the .env with the new lines.
 #    Right before the .env write it is (re)set to 600: always when it is new, and when a
 #    secret goes into an existing one (step 3 may be stale by then).
-cat > "/path/to/docker-compose.yml"     # content sent on stdin
+(write) "/path/to/docker-compose.yml"     # content sent on stdin (see "How files are written")
 touch "/path/to/.env" && chmod 600 "/path/to/.env"
-cat > "/path/to/.env"     # content sent on stdin
+(write) "/path/to/.env"     # content sent on stdin (see "How files are written")
 
 # 5. Check the whole stack before starting anything (a detected stack gets -p <project>)
 docker compose [-p <project>] -f "/path/to/docker-compose.yml" config -q
@@ -538,7 +538,8 @@ cat "/path/to/docker-compose.yml"
 Every write uses the same pattern: one command that copies its stdin into the file, with the new content sent over the SSH channel's stdin (which is then closed):
 
 ```bash
-cat > "/path/to/file"        # stdin: the new content, byte for byte
+tmp=$(mktemp); cat > "$tmp"   # stdin: the new content, byte for byte
+[ "$(wc -c < "$tmp")" = N ] && cat "$tmp" > "/path/to/file"; rm -f "$tmp"   # size-checked, written in place
 ```
 
 **Why stdin?** The content is never part of a shell command, so quotes, dollar signs, newlines and backslashes need no escaping, and it never appears on a command line: command lines are visible to every user of the server (`ps`, `/proc/<pid>/cmdline`), and a `.env` holds secrets. The path is shell-quoted; a non-zero exit (e.g. permission denied) fails the write as before.

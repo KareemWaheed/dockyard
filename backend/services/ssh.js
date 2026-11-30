@@ -152,7 +152,7 @@ function writeFileCommand(remotePath, byteLength) {
   const p = shellQuote(remotePath);
   const n = Number(byteLength);
   if (!Number.isInteger(n) || n < 0) throw new Error('writeFileCommand needs the content byte length');
-  return `tmp=$(mktemp) || exit 1; cat > "$tmp" && [ "$(wc -c < "$tmp" | tr -d ' ')" = '${n}' ] && cat "$tmp" > ${p}; rc=$?; rm -f -- "$tmp"; exit $rc`;
+  return `tmp=$(mktemp) || exit 1; cat > "$tmp" && { [ "$(wc -c < "$tmp" | tr -d ' ')" = '${n}' ] || { echo "short write: received a different size than the ${n} bytes sent; the file was not changed" >&2; false; }; } && cat "$tmp" > ${p}; rc=$?; rm -f -- "$tmp"; exit $rc`;
 }
 
 async function writeFile(conn, remotePath, content) {

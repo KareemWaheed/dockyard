@@ -152,11 +152,11 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
                     <Checkbox aria-label={`Store ${label} in .env`} checked={row.secret} onCheckedChange={(c) => updateRow(i, { secret: c === true, secretTouched: true })} />
                     secret (.env)
                   </label>
-                  <Button type="button" variant="ghost" size="sm" aria-label={`Remove ${label}`} onClick={() => update({ env: form.env.filter((_, j) => j !== i) })}>✕</Button>
+                  <Button type="button" variant="ghost" size="sm" aria-label={`Remove ${label}`} onClick={() => update((f) => ({ env: f.env.filter((_, j) => j !== i) }))}>✕</Button>
                 </div>
               );
             })}
-            <Button type="button" variant="outline" size="sm" onClick={() => update({ env: [...form.env, envRow()] })}>Add variable</Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => update((f) => ({ env: [...f.env, envRow()] }))}>Add variable</Button>
             <p className="text-xs text-muted-foreground">Secret values go to .env as &lt;SERVICE&gt;_&lt;KEY&gt;; the others are written inline in the compose file.</p>
           </fieldset>
 

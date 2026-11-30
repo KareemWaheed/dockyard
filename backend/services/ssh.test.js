@@ -163,6 +163,7 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
         // a short read (connection dropped: fewer bytes than announced) leaves the target untouched
         out = run(`${dir}/.env`, 'PART', 99);
         assert.notStrictEqual(out.status, 0, 'refused when the byte count does not match');
+        assert.match(out.stderr, /short write/, 'says why');
         assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n", 'target unchanged');
         let linked = false;
         try { fs.writeFileSync(`${dir}/real.env`, 'A=1\n'); fs.symlinkSync(`${dir}/real.env`, `${dir}/link.env`); linked = fs.lstatSync(`${dir}/link.env`).isSymbolicLink(); } catch { /* no symlinks here */ }
