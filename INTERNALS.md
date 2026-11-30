@@ -295,27 +295,32 @@ Each line is streamed to the browser in real time. Closing the panel closes the 
 
 Fill out the form (name, image repository, tag, restart, ports, environment rows, optional Traefik routing) → **Preview** → **Create service**.
 
-**Preview** sends the same request with `dryRun: true`: the backend reads the compose file (and the `.env` when something goes in it), plans the change exactly as it would write it, and returns the new service block and the `.env` lines. Secret values are masked (`********`) by the backend and again by the dialog. Nothing is written, no check or `up` runs, and the stack lock is not taken. Any edit to the form drops the preview, so **Create service** always sends what was last previewed. A refusal (duplicate name, `.env` collision, ...) already shows up at Preview.
+**Preview** sends the same request with `dryRun: true`: the backend reads the compose file (and the `.env` when something goes in it), plans the change exactly as it would write it, and returns the new service block and the `.env` lines. Secret values are masked (`********`) by the backend and again by the dialog. Nothing is written, no check or `up` runs, and the stack lock is not taken. The form is disabled while a request runs. Any edit drops the preview, and a preview answered after an edit is discarded; **Create service** sends exactly the body that was previewed. A refusal (duplicate name, `.env` collision, ...) already shows up at Preview, and so does the note when an existing `.env` will be made private (below).
 
 ```bash
 # 1. Read the compose file, and the .env next to it when the tag or a secret goes there
 cat "/path/to/docker-compose.yml"
 cat "/path/to/.env"          # read as for Update Env; a missing .env is created
 
-# 2. Write the compose file with the new service, then the .env with the new lines.
+# 2. When a secret goes into an existing .env that group/other can read, make it private first
+#    (if stat or chmod fails, nothing is written and the action is refused)
+stat -c %a "/path/to/.env"                              # e.g. 644
+chmod 600 "/path/to/.env"
+
+# 3. Write the compose file with the new service, then the .env with the new lines.
 #    A .env that did not exist is created with mode 600 before anything is written into it.
 echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
 touch "/path/to/.env" && chmod 600 "/path/to/.env"     # only when the .env is new
 echo '<base64_encoded_content>' | base64 -d > "/path/to/.env"
 
-# 3. Check the whole stack before starting anything
+# 4. Check the whole stack before starting anything
 docker compose -f "/path/to/docker-compose.yml" config -q
 
-# 4. Start the new service
+# 5. Start the new service
 docker compose -f "/path/to/docker-compose.yml" up -d "new-service-name"
 ```
 
-If the check or `up` fails, **both** files get their previous content back (a `.env` this action created is removed) and the error is returned (see **Validate and roll back** under Update Environment Variable). The whole action holds the stack lock.
+If the check or `up` fails, **both** files get their previous content back (a `.env` this action created is removed) and the error is returned (see **Validate and roll back** under Update Environment Variable). A `chmod 600` done in step 2 is not undone. The whole action holds the stack lock. When step 2 changed the mode, the result says so (".env was mode 644; it was set to 600 because it now holds secrets").
 
 What goes where (`<SERVICE>` is the service name upper-cased, every character other than `A-Z0-9` turned into `_`; `beta-backend` → `BETA_BACKEND`):
 
@@ -329,10 +334,12 @@ What goes where (`<SERVICE>` is the service name upper-cased, every character ot
 
 A row is **secret** by default when its key matches `PASS|SECRET|KEY|TOKEN|DSN` (case-insensitive); the user can flip it per row. Update Tag on the new service then takes the `.env` path (Case B), since the image ends with `:${TAG_<SERVICE>}`.
 
-**`.env` variables are only ever added**, never overwritten, so a new service cannot change what another service reads:
-- not set yet → appended;
-- already set to the **same** value → reused, the line is left alone (the preview marks it "already set, reused"). A reused `TAG_<SERVICE>` is then shared: Update Tag on either service changes both;
-- set to a **different** value → refused: "TAG_X is already set in .env to a different value; nothing was written. Rename the service or remove TAG_X from .env by hand". The message names the variable only, never a value.
+**`.env` variables are only ever added**, never overwritten and never shared, so a new service cannot change what another service reads. Messages name the variable only, never a value.
+- A name whose `<SERVICE>` part equals another service's (`my-app`, `my_app`, `MY.APP`) is refused: "Service my_app would use the same .env variable names as service my-app (MY_APP_...); choose another name".
+- A variable that the compose file already reads anywhere (`${VAR}`, `${VAR:-x}`, `${VAR-x}`, `${VAR:?x}`, `$VAR`, or a bare `- VAR` / `VAR:` environment entry; `$$VAR` is a literal) is refused, whether `.env` sets it or not: "TAG_X is already used by service web in this stack; nothing was written. Choose another service name".
+- Not set in `.env` → appended.
+- An existing **secret** variable is always refused with the same message, whatever its value ("X is already set in .env; nothing was written. ..."), so a dry run cannot confirm a guessed value.
+- An existing `TAG_<SERVICE>` that nothing references is reused (left alone; the preview marks it "already set, reused") only when its raw text reads as the tag: exactly what would be written, or the tag in single quotes. Anything else (another value, double quotes, an unquoted `$`) is refused: "TAG_X is already set in .env to a different value; nothing was written. Rename the service or remove TAG_X from .env by hand".
 
 **Traefik section** (off by default; off = internal service, no Traefik labels): hosts (comma list), optional path prefix, container port, middlewares (`cors-open@file`, `gzip@file`, `body-limit@file`, `strip-api@file`; `body-limit` is on by default, `strip-api` can only be picked with a path prefix). The router and the Traefik service are named after the compose service. Labels, in this order:
 
