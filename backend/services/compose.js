@@ -1,4 +1,5 @@
 const yaml = require('js-yaml');
+const YAML = require('yaml');
 
 function detectMode(imageLine) {
   return /\$\{[^}]+\}/.test(imageLine) ? 'env' : 'compose';
@@ -36,18 +37,80 @@ function stringifyEnvFile(vars) {
   return Object.entries(vars).map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
 }
 
+// Compose edits go through the `yaml` Document API so comments, anchors and
+// aliases survive. A changed scalar is spliced into the original text, so the
+// rest of the file stays byte-for-byte the same; structural changes (adding or
+// removing an entry) re-serialise the document, keeping comments and anchors.
+function parseComposeDoc(content) {
+  const doc = YAML.parseDocument(content);
+  if (doc.errors.length) throw new Error(`Cannot parse compose file: ${doc.errors[0].message}`);
+  return doc;
+}
+
+function stringifyComposeDoc(doc, original) {
+  return doc.toString({
+    lineWidth: 0,
+    // Keep the file's own style for `key:\n- item` vs `key:\n  - item` and `[ a ]` vs `[a]`.
+    indentSeq: !/^( *)[^\s#-][^\n]*:[ \t]*(#[^\n]*)?\r?\n\1- /m.test(original),
+    flowCollectionPadding: /:[ \t]*[[{] /.test(original),
+  });
+}
+
+function getServiceNode(doc, serviceName) {
+  const service = doc.getIn(['services', serviceName], true);
+  if (YAML.isAlias(service)) throw new Error(`Service ${serviceName} is a YAML alias; edit the anchored definition instead`);
+  if (!YAML.isMap(service)) throw new Error(`Service ${serviceName} not found in compose file`);
+  return service;
+}
+
+// The service's own `key` node; refuses aliases and keys that would shadow a `<<` merge.
+function getOwnCollection(service, serviceName, key) {
+  let node = service.get(key, true);
+  if (YAML.isScalar(node) && node.value == null) node = null; // `key:` with no value
+  if (YAML.isAlias(node)) throw new Error(`${key} of ${serviceName} is a YAML alias; edit the anchored definition instead`);
+  if (node == null && service.has('<<')) {
+    throw new Error(`${serviceName} inherits settings through '<<'; add ${key} to it by hand`);
+  }
+  return node;
+}
+
+function plainScalarSafe(value, inFlow) {
+  try {
+    if (/[\r\n]/.test(value)) return false;
+    if (YAML.parse(`k: ${value}`)?.k !== value) return false;
+    return !inFlow || YAML.parse(`[${value}]`)?.[0] === value;
+  } catch {
+    return false;
+  }
+}
+
+// Replace one string scalar, keeping its quoting style and every other byte of the file.
+function replaceScalar(content, doc, node, value, inFlow) {
+  let text = null;
+  if (node.value != null && node.range && node.range[1] > node.range[0]) {
+    if (node.type === 'QUOTE_DOUBLE') text = JSON.stringify(value);
+    else if (node.type === 'QUOTE_SINGLE') text = `'${value.replace(/'/g, "''")}'`;
+    else if (node.type === 'PLAIN') text = plainScalarSafe(value, inFlow) ? value : JSON.stringify(value);
+  }
+  if (text === null) {
+    node.value = value;
+    return stringifyComposeDoc(doc, content);
+  }
+  return content.slice(0, node.range[0]) + text + content.slice(node.range[1]);
+}
+
 function updateImageInCompose(composeContent, serviceName, newTag) {
   // Replace the tag in the image line for the given service
   // Works for literal image lines: replaces everything after the last colon
-  const doc = yaml.load(composeContent);
-  const service = doc.services?.[serviceName];
-  if (!service) throw new Error(`Service ${serviceName} not found in compose file`);
-
-  const currentImage = service.image;
+  const doc = parseComposeDoc(composeContent);
+  const service = getServiceNode(doc, serviceName);
+  const node = service.get('image', true);
+  if (YAML.isAlias(node)) throw new Error(`image of ${serviceName} is a YAML alias; edit the anchored definition instead`);
+  const currentImage = YAML.isScalar(node) ? node.value : undefined;
+  if (typeof currentImage !== 'string') throw new Error(`Cannot parse image line: ${currentImage}`);
   const colonIdx = currentImage.lastIndexOf(':');
   if (colonIdx === -1) throw new Error(`Cannot parse image line: ${currentImage}`);
-  service.image = currentImage.slice(0, colonIdx + 1) + newTag;
-  return yaml.dump(doc, { lineWidth: -1, quotingType: '"' });
+  return replaceScalar(composeContent, doc, node, currentImage.slice(0, colonIdx + 1) + newTag, service.flow);
 }
 
 function escapeRegExp(value) {
@@ -67,18 +130,30 @@ function updateEnvVar(envContent, varName, newValue) {
 }
 
 function addEnvVarToCompose(composeContent, serviceName, key, value) {
-  const doc = yaml.load(composeContent);
-  const service = doc.services?.[serviceName];
-  if (!service) throw new Error(`Service ${serviceName} not found`);
-  if (!service.environment) service.environment = [];
-  if (Array.isArray(service.environment)) {
-    // Remove existing entry if present
-    service.environment = service.environment.filter(e => !e.startsWith(`${key}=`));
-    service.environment.push(`${key}=${value}`);
+  const doc = parseComposeDoc(composeContent);
+  const service = getServiceNode(doc, serviceName);
+  const env = getOwnCollection(service, serviceName, 'environment');
+  if (env == null) {
+    service.set('environment', doc.createNode([`${key}=${value}`]));
+  } else if (YAML.isSeq(env)) {
+    const isKey = (item) => YAML.isScalar(item) && typeof item.value === 'string' && item.value.startsWith(`${key}=`);
+    const matches = env.items.filter(isKey);
+    if (matches.length === 1) return replaceScalar(composeContent, doc, matches[0], `${key}=${value}`, env.flow);
+    if (matches.length === 0) {
+      env.add(doc.createNode(`${key}=${value}`));
+    } else {
+      // Duplicates: keep the first one's position, drop the rest.
+      matches[0].value = `${key}=${value}`;
+      env.items = env.items.filter((item) => !isKey(item) || item === matches[0]);
+    }
+  } else if (YAML.isMap(env)) {
+    const node = env.get(key, true);
+    if (YAML.isScalar(node)) return replaceScalar(composeContent, doc, node, value, env.flow);
+    env.set(key, value);
   } else {
-    service.environment[key] = value;
+    throw new Error(`environment of ${serviceName} is neither a list nor a map`);
   }
-  return yaml.dump(doc, { lineWidth: -1 });
+  return stringifyComposeDoc(doc, composeContent);
 }
 
 function labelsToObject(labels) {
@@ -95,13 +170,6 @@ function labelsToObject(labels) {
   return { ...labels };
 }
 
-function mergeLabelsLikeOriginal(originalLabels, nextLabels) {
-  if (Array.isArray(originalLabels)) {
-    return Object.entries(nextLabels).map(([key, value]) => `${key}=${value}`);
-  }
-  return nextLabels;
-}
-
 function getServiceLabel(composeContent, serviceName, labelKey) {
   const doc = yaml.load(composeContent);
   const service = doc.services?.[serviceName];
@@ -111,25 +179,53 @@ function getServiceLabel(composeContent, serviceName, labelKey) {
 }
 
 function setManagedLabelInCompose(composeContent, serviceName, enabled) {
-  const doc = yaml.load(composeContent);
-  const service = doc.services?.[serviceName];
-  if (!service) throw new Error(`Service ${serviceName} not found`);
+  const KEY = 'com.dockyard.managed';
+  const doc = parseComposeDoc(composeContent);
+  const service = getServiceNode(doc, serviceName);
+  const labels = getOwnCollection(service, serviceName, 'labels');
 
-  const currentLabels = labelsToObject(service.labels);
-  if (enabled) currentLabels['com.dockyard.managed'] = 'true';
-  else delete currentLabels['com.dockyard.managed'];
-
-  if (Object.keys(currentLabels).length === 0) delete service.labels;
-  else service.labels = mergeLabelsLikeOriginal(service.labels, currentLabels);
-
-  return yaml.dump(doc, { lineWidth: -1, quotingType: '"' });
+  if (labels == null) {
+    if (!enabled) return composeContent;
+    service.set('labels', doc.createNode({ [KEY]: 'true' }));
+  } else if (YAML.isSeq(labels)) {
+    const isKey = (item) => YAML.isScalar(item) && typeof item.value === 'string'
+      && (item.value === KEY || item.value.startsWith(`${KEY}=`));
+    const matches = labels.items.filter(isKey);
+    if (enabled) {
+      if (matches.length === 0) labels.add(doc.createNode(`${KEY}=true`));
+      else if (matches.length === 1 && matches[0].value !== `${KEY}=true`) {
+        return replaceScalar(composeContent, doc, matches[0], `${KEY}=true`, labels.flow);
+      } else return composeContent;
+    } else {
+      if (matches.length === 0) return composeContent;
+      labels.items = labels.items.filter((item) => !isKey(item));
+      if (labels.items.length === 0) service.delete('labels');
+    }
+  } else if (YAML.isMap(labels)) {
+    if (enabled) {
+      const node = labels.get(KEY, true);
+      if (YAML.isScalar(node) && String(node.value) === 'true') return composeContent;
+      if (YAML.isScalar(node)) return replaceScalar(composeContent, doc, node, 'true', labels.flow);
+      labels.set(KEY, 'true');
+    } else {
+      if (!labels.has(KEY)) return composeContent;
+      labels.delete(KEY);
+      if (labels.items.length === 0) service.delete('labels');
+    }
+  } else {
+    throw new Error(`labels of ${serviceName} are neither a list nor a map`);
+  }
+  return stringifyComposeDoc(doc, composeContent);
 }
 
 function appendService(composeContent, serviceDef) {
-  const doc = yaml.load(composeContent);
-  if (!doc.services) doc.services = {};
-  doc.services[serviceDef.name] = buildServiceObject(serviceDef);
-  return yaml.dump(doc, { lineWidth: -1, quotingType: '"' });
+  const doc = parseComposeDoc(composeContent);
+  const services = doc.get('services', true);
+  const node = doc.createNode(buildServiceObject(serviceDef));
+  if (services == null) doc.set('services', doc.createNode({ [serviceDef.name]: node }));
+  else if (YAML.isMap(services)) services.set(serviceDef.name, node);
+  else throw new Error('services in the compose file is not a map');
+  return stringifyComposeDoc(doc, composeContent);
 }
 
 function buildServiceObject(def) {

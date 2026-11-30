@@ -188,7 +188,7 @@ Opens the env panel. On save:
 
 ```bash
 cat "/path/to/docker-compose.yml"
-# Backend adds/replaces KEY=VALUE in the environment array, dumps YAML back
+# Backend edits KEY=VALUE in place (or appends it); comments and anchors in the file are kept
 echo '<base64_encoded_content>' | base64 -d > "/path/to/docker-compose.yml"
 docker compose -f "/path/to/docker-compose.yml" up -d "service-name"
 ```
