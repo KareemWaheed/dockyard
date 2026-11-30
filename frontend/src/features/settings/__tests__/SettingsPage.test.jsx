@@ -56,15 +56,40 @@ describe('Settings', () => {
     const paths = within(sheet).getAllByLabelText('Compose file path');
     expect(paths[0]).not.toHaveAttribute('readonly');
     expect(paths[1]).toHaveAttribute('readonly');
-    expect(within(sheet).queryByRole('button', { name: 'Remove stack beta' })).toBeNull();
     await user.click(within(sheet).getByRole('switch', { name: 'Hide stack beta' }));
+    expect(within(sheet).queryByRole('button', { name: 'Remove stack beta' })).toBeNull();
     await user.click(within(sheet).getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(api.updateSettingsServer).toHaveBeenCalledWith(3, expect.objectContaining({
       stacks: [
         expect.objectContaining({ id: 1, name: 'Main' }),
         { id: 9, name: 'beta', path: '/home/ec2-user/stacks/beta/docker-compose.yml', versionInfo: {}, hidden: true },
       ],
+      knownIds: [1, 9],
+      deletedIds: [],
     })));
+  });
+
+  it.each([
+    ['hides a detected stack that still has containers', [{ id: 9, name: 'beta', containers: [{ name: 'api' }] }], true],
+    ['deletes a detected stack whose containers are gone', [], false],
+  ])('%s when it is removed', async (_title, liveStacks, hides) => {
+    api.fetchSettingsServers.mockResolvedValue([{ ...server, stacks: [
+      ...server.stacks,
+      { id: 9, name: 'beta', path: '/home/ec2-user/stacks/beta/docker-compose.yml', auto: 1, hidden: 0, versionInfo: {} },
+    ] }]);
+    api.fetchContainers.mockResolvedValue({ stacks: liveStacks, standalone: [] });
+    api.updateSettingsServer.mockResolvedValue({ ok: true });
+    const { queryClient } = renderApp('/settings/servers');
+    const user = userEvent.setup();
+    await waitFor(() => expect(queryClient.getQueryData(['containers', 'stage'])).toBeTruthy());
+    await user.click(await screen.findByRole('button', { name: 'Edit stage' }));
+    const sheet = await screen.findByRole('dialog', { name: 'Edit stage' });
+    await user.click(within(sheet).getByRole('button', { name: 'Remove stack beta' }));
+    await user.click(within(sheet).getByRole('button', { name: 'Save' }));
+    const main = expect.objectContaining({ id: 1, name: 'Main' });
+    await waitFor(() => expect(api.updateSettingsServer).toHaveBeenCalledWith(3, expect.objectContaining(hides
+      ? { stacks: [main, expect.objectContaining({ id: 9, hidden: true })], deletedIds: [] }
+      : { stacks: [main], deletedIds: [9], knownIds: [1, 9] })));
   });
 
   it('removes a server only after confirmation', async () => {

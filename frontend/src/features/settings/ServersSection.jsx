@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Pencil, Plus, Trash2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -41,6 +42,8 @@ export function serverToForm(s) {
           name: st.name, path: st.path, versionInfo: versionInfoMapToRows(st.versionInfo),
         }))
       : [emptyStack()],
+    knownIds: (s.stacks || []).map((st) => st.id).filter((id) => id != null),
+    deletedIds: [],
   };
 }
 
@@ -74,6 +77,10 @@ export function formToBody(form) {
       name: s.name, path: s.path, versionInfo: versionInfoRowsToMap(s.versionInfo),
       ...(s.hidden && { hidden: true }),
     })),
+    // The server deletes only rows this form knew about (a manual row left out) or removed
+    // (deletedIds), never a stack detected after the form was opened.
+    knownIds: form.knownIds || [],
+    deletedIds: form.deletedIds || [],
   };
 }
 
@@ -81,6 +88,23 @@ function ServerForm({ form, setForm, editing }) {
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
   const setStack = (i, patch) => setForm((f) => ({ ...f, stacks: f.stacks.map((s, idx) => (idx === i ? { ...s, ...patch } : s)) }));
   const setVi = (i, j, k, v) => setStack(i, { versionInfo: form.stacks[i].versionInfo.map((r, idx) => (idx === j ? { ...r, [k]: v } : r)) });
+  // A detected stack still running would be detected again on the next poll: hide it instead.
+  // Its containers are known from the last dashboard poll (not fetched here); with no poll
+  // data it counts as running.
+  const queryClient = useQueryClient();
+  const removeStack = (i) => {
+    const st = form.stacks[i];
+    if (st.auto) {
+      const live = queryClient.getQueryData(qk.containers(form.env_key));
+      const running = !live || live.stacks?.some((s) => s.id === st.id && s.containers?.length);
+      if (running) return setStack(i, { hidden: true });
+    }
+    setForm((f) => ({
+      ...f,
+      stacks: f.stacks.filter((_, idx) => idx !== i),
+      deletedIds: st.auto && st.id != null ? [...(f.deletedIds || []), st.id] : f.deletedIds,
+    }));
+  };
 
   return (
     <>
@@ -152,20 +176,22 @@ function ServerForm({ form, setForm, editing }) {
               <Field label="Compose file path" htmlFor={`stack-${i}-path`} className="flex-1">
                 <Input id={`stack-${i}-path`} className="h-10 font-mono" placeholder="/app/docker-compose.yml" value={st.path} readOnly={st.auto} onChange={(e) => setStack(i, { path: e.target.value })} />
               </Field>
-              {st.auto ? (
+              {st.auto && (
                 <label className="flex h-10 shrink-0 items-center gap-2 text-xs text-muted-foreground">
                   <Switch aria-label={`Hide stack ${st.name || i + 1}`} checked={!!st.hidden} onCheckedChange={(v) => setStack(i, { hidden: v })} />
                   Hide
                 </label>
-              ) : (
-                <Button type="button" variant="ghost" size="icon" className="size-10 shrink-0" aria-label={`Remove stack ${st.name || i + 1}`} onClick={() => setForm((f) => ({ ...f, stacks: f.stacks.filter((_, idx) => idx !== i) }))}>
+              )}
+              {!(st.auto && st.hidden) && (
+                <Button type="button" variant="ghost" size="icon" className="size-10 shrink-0" aria-label={`Remove stack ${st.name || i + 1}`} onClick={() => removeStack(i)}>
                   <Trash2 className="size-4" />
                 </Button>
               )}
             </div>
             {st.auto && (
               <p className="text-xs text-muted-foreground">
-                <Tag>detected</Tag> found from the containers’ compose labels; the path can’t be changed. Hide it to keep it off the dashboard.
+                <Tag>detected</Tag> found from the containers’ compose labels; the path can’t be changed. Hide it to keep it off the dashboard;
+                removing it only works once its containers are gone (otherwise it is hidden, since it would be detected again).
               </p>
             )}
             <div className="space-y-2 rounded-md bg-muted/50 p-2">
