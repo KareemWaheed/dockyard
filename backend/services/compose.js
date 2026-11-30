@@ -48,11 +48,40 @@ function literalTagColon(imageLine) {
   return tag && !/[${}]/.test(tag) ? idx : -1;
 }
 
-// The variable name when the whole value is a single ${VAR...} reference, else null.
+// The variable name when the whole value is a single ${VAR...} or $VAR reference, else null.
 const SOLE_VAR_REF_RE = new RegExp(`^${VAR_REF_RE.source}$`);
+const SOLE_BARE_VAR_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)$/;
 function soleVarRef(value) {
-  const m = SOLE_VAR_REF_RE.exec(String(value).trim());
+  const v = String(value).trim();
+  const m = SOLE_VAR_REF_RE.exec(v) || SOLE_BARE_VAR_RE.exec(v);
   return m ? m[1] : null;
+}
+
+// Names of the variables Compose substitutes into a compose-file value: ${NAME...} and
+// $NAME (also inside a ${A:-${B}} default). `$$` is a literal `$`, not a reference.
+function varRefNames(value) {
+  const s = String(value);
+  const names = [];
+  for (let i = s.indexOf('$'); i !== -1; i = s.indexOf('$', i)) {
+    if (s[i + 1] === '$') { i += 2; continue; }
+    if (s[i + 1] === '{') {
+      let depth = 0;
+      let end = i + 1;
+      for (; end < s.length; end++) {
+        if (s[end] === '{') depth++;
+        else if (s[end] === '}' && --depth === 0) break;
+      }
+      const inner = s.slice(i + 2, end);
+      const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(inner);
+      if (name) names.push(name[0], ...varRefNames(inner.slice(name[0].length)));
+      i = end + 1;
+      continue;
+    }
+    const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s.slice(i + 1));
+    if (name) names.push(name[0]);
+    i += 1 + (name ? name[0].length : 0);
+  }
+  return names;
 }
 
 function parseEnvFile(content) {
@@ -225,6 +254,20 @@ function replaceScalar(content, doc, node, value, inFlow) {
   return checkedOutput(doc, content.slice(0, node.range[0]) + text + content.slice(node.range[1]));
 }
 
+// A service as Compose sees it (plain JS, aliases and merges resolved), for reading only.
+function resolvedService(doc, serviceName) {
+  const service = composeToJS(doc)?.services?.[serviceName];
+  if (service == null || typeof service !== 'object') throw new Error(`Service ${serviceName} not found in compose file`);
+  return service;
+}
+
+// The image a service runs, read with the same parser the edits use: aliases and `<<`
+// merges resolved. null when the service has none.
+function getServiceImage(composeContent, serviceName) {
+  const image = resolvedService(parseComposeDoc(composeContent), serviceName).image;
+  return image == null ? null : String(image);
+}
+
 function updateImageInCompose(composeContent, serviceName, newTag) {
   // Replace the tag in the image line for the given service
   // Works for literal image lines: replaces everything after the last colon
@@ -264,8 +307,10 @@ function addEnvVarToCompose(composeContent, serviceName, key, value) {
   if (env == null) {
     service.set('environment', doc.createNode([`${key}=${value}`]));
   } else if (YAML.isSeq(env)) {
-    refuseAliasedItem(doc, env, (v) => v.startsWith(`${key}=`), `${key} in environment of ${serviceName}`);
-    const isKey = (item) => YAML.isScalar(item) && typeof item.value === 'string' && item.value.startsWith(`${key}=`);
+    // `- KEY` (no `=`, the value comes from the shell) is the entry for KEY too.
+    const isKeyValue = (v) => v === key || v.startsWith(`${key}=`);
+    refuseAliasedItem(doc, env, isKeyValue, `${key} in environment of ${serviceName}`);
+    const isKey = (item) => YAML.isScalar(item) && typeof item.value === 'string' && isKeyValue(item.value);
     const matches = env.items.filter(isKey);
     for (const m of matches) refuseShared(doc, m, `${key} in environment of ${serviceName}`);
     if (matches.length === 1) return replaceScalar(composeContent, doc, matches[0], `${key}=${value}`, env.flow);
@@ -365,7 +410,10 @@ function appendService(composeContent, serviceDef) {
   const node = doc.createNode(buildServiceObject(serviceDef));
   // `services:` with no value parses as a null Scalar: same as a missing key.
   if (services == null || (YAML.isScalar(services) && services.value == null)) doc.set('services', doc.createNode({ [serviceDef.name]: node }));
-  else if (YAML.isMap(services)) services.set(serviceDef.name, node);
+  else if (YAML.isMap(services)) {
+    if (services.has(serviceDef.name)) throw new Error(`Service ${serviceDef.name} already exists in this stack`);
+    services.set(serviceDef.name, node);
+  }
   else throw new Error('services in the compose file is not a map');
   return stringifyComposeDoc(doc, composeContent);
 }
@@ -407,8 +455,8 @@ function validateEnvChanges(changes) {
 // Applies each change to the compose file or .env, matching the single-key
 // behavior of update-env: keys whose compose entry references ${…} live in .env.
 function applyEnvChanges(composeContent, envContent, serviceName, changes) {
-  const service = yaml.load(composeContent).services?.[serviceName];
-  if (!service) throw new Error(`Service ${serviceName} not found`);
+  // Read with the same parser the edit uses (aliases and `<<` merges resolved).
+  const service = resolvedService(parseComposeDoc(composeContent), serviceName);
   let compose = composeContent;
   let envOut = envContent;
   let composeChanged = false;
@@ -416,15 +464,17 @@ function applyEnvChanges(composeContent, envContent, serviceName, changes) {
   for (const { key, value } of changes) {
     let current;
     if (Array.isArray(service.environment)) {
-      const entry = service.environment.find((e) => typeof e === 'string' && e.startsWith(`${key}=`));
+      const entry = service.environment.find((e) => typeof e === 'string' && (e === key || e.startsWith(`${key}=`)));
       current = entry?.slice(key.length + 1);
     } else {
       current = service.environment?.[key];
     }
-    if (typeof current === 'string' && current.includes('${')) {
-      // KEY=${OTHER} is fed by OTHER in .env, so that is the variable to write.
+    const refs = typeof current === 'string' ? varRefNames(current) : [];
+    if (refs.length) {
+      // KEY=${OTHER} (or $OTHER) is fed by OTHER in .env, so that is the variable to write.
       const ref = soleVarRef(current);
-      if (!ref) throw new Error(`${key} is built from several values (${current}); edit the .env variables it references instead`);
+      // Name the variables only: the rest of the value may hold a secret.
+      if (!ref) throw new Error(`${key} is built from several values (${[...new Set(refs)].join(', ')}); edit the .env variables it references instead`);
       envOut = updateEnvVar(envOut, ref, value);
       envChanged = true;
     } else {
@@ -442,6 +492,7 @@ module.exports = {
   literalTagColon,
   parseEnvFile,
   stringifyEnvFile,
+  getServiceImage,
   updateImageInCompose,
   updateEnvVar,
   escapeRegExp,
