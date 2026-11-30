@@ -43,7 +43,11 @@ assert.throws(
 );
 
 // Anchors nothing refers to, or that only other entries share, do not block an edit.
-assert.match(addEnvVarToCompose('services:\n  a:\n    environment: &e\n      A: 1\n', 'a', 'A', '2'), /A: "2"|A: 2/);
+// The new value is a string, so it is quoted (a plain 2 would be a number); the anchor stays.
+assert.strictEqual(
+  addEnvVarToCompose('services:\n  a:\n    environment: &e\n      A: 1\n', 'a', 'A', '2'),
+  'services:\n  a:\n    environment: &e\n      A: "2"\n',
+);
 const otherEntryShared = 'services:\n  a:\n    environment:\n      - &p B=1\n      - A=1\n  b:\n    environment:\n      - *p\n';
 assert.strictEqual(addEnvVarToCompose(otherEntryShared, 'a', 'A', '2'), otherEntryShared.replace('- A=1', '- A=2'));
 
