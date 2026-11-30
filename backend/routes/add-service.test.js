@@ -25,6 +25,8 @@ require.cache[require.resolve('../services/ssh')] = {
       // working_dir of a detected project's containers
       const wd = /^docker ps -a --filter 'label=com\.docker\.compose\.project=(.+?)' --format /.exec(cmd);
       if (wd) return (calls.workdirs[wd[1]] || []).join('\n');
+      // every container's labels on the host (Traefik router names are global)
+      if (cmd.startsWith("docker ps -a --format '{{.Names}}")) return calls.hostLabels || '';
       const probe = /^if \[ -e '(.+?)' \]; then cat /.exec(cmd); // readOptionalFile: exit 3 when missing
       if (probe) {
         if (calls.beforeProbe) calls.beforeProbe(probe[1]);
@@ -375,6 +377,13 @@ server.listen(0, async () => {
     assert.strictEqual(res.status, 400);
     assert.match((await res.json()).error, /1 to 65535/);
     assert.strictEqual(calls.exec.length, 0);
+
+    // a router name used by any container on the host (another stack, another directory) is refused
+    calls.hostLabels = 'other-stack-api\tcom.docker.compose.project=x,traefik.http.routers.hostclash.rule=Host(`a.b`),traefik.enable=true\n';
+    res = await post(port, { ...routed, name: 'hostclash', dryRun: true });
+    assert.strictEqual(res.status, 500);
+    assert.match((await res.json()).error, /Traefik router hostclash is already used by container other-stack-api on this server/);
+    calls.hostLabels = '';
 
     console.log('add-service route tests passed');
   } catch (err) {

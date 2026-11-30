@@ -54,12 +54,28 @@ async function detectedEnvProblem(conn, stack, composeDir) {
   return null;
 }
 
+// Traefik router and service names are global across every container on the host (any stack,
+// Dockyard-managed or not). Refuse a name some container's labels already use.
+async function refuseRouterOnHost(conn, router) {
+  const out = await exec(conn, `docker ps -a --format ${shellQuote('{{.Names}}\t{{.Labels}}')}`);
+  const prefixes = [`traefik.http.routers.${router}.`, `traefik.http.services.${router}.`];
+  for (const line of out.split('\n')) {
+    const [container, labels = ''] = line.split('\t');
+    if (!container) continue;
+    if (labels.split(',').some((l) => prefixes.some((p) => l.trim().startsWith(p)))) {
+      throw new Error(`Traefik router ${router} is already used by container ${container} on this server; choose another service name`);
+    }
+  }
+}
+
 // What a plan was computed from: the compose file, the .env and the files sharing it. The
 // preview returns it; Create sends it back and is refused when the files changed meanwhile.
-function snapshotOf(composeContent, envContent, siblings) {
+// envBlocked (why the .env cannot be used, from docker labels) is part of it too: if it changes,
+// the tag would go to a different place than the preview showed.
+function snapshotOf(composeContent, envContent, siblings, envBlocked = null) {
   const h = crypto.createHash('sha256');
   // Each part is length-prefixed, so no two different sets of files hash alike.
-  for (const part of [composeContent, envContent, ...siblings.flatMap((s) => [s.path, s.content])]) {
+  for (const part of [composeContent, envContent, ...siblings.flatMap((s) => [s.path, s.content]), envBlocked]) {
     h.update(part === null ? 'missing;' : `${Buffer.byteLength(part)}:`).update(part ?? '');
   }
   return h.digest('hex');
@@ -147,7 +163,8 @@ router.post('/:env/:stackIdx', async (req, res) => {
         }
         if (content !== null) siblings.push({ path: file, content });
       }
-      return { composeContent, envContent, snapshot: snapshotOf(composeContent, envContent, siblings), ...planAddService(composeContent, envContent, def, { composeDir, siblings, envBlocked }) };
+      if (def.traefik) await refuseRouterOnHost(conn, def.name);
+      return { composeContent, envContent, snapshot: snapshotOf(composeContent, envContent, siblings, envBlocked), ...planAddService(composeContent, envContent, def, { composeDir, siblings, envBlocked }) };
     };
     // An existing .env that gets a secret is made private (600) first; a new one is created 600.
     const tightens = (p) => p.env !== null && p.envContent !== null && p.envLines.some((l) => l.secret && !l.reused);
