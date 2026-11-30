@@ -18,7 +18,7 @@ beforeEach(() => {
     ],
     standalone: [],
   });
-  api.addService.mockResolvedValue({ ok: true });
+  api.addService.mockImplementation(async (_e, _r, body) => (body.dryRun ? { ok: true, preview: { yaml: 'cache: {}', env: [] } } : { ok: true }));
 });
 
 describe('detected stacks', () => {
@@ -29,9 +29,14 @@ describe('detected stacks', () => {
     expect(screen.queryByRole('button', { name: 'Add service to app' })).toBeNull();
     const dialog = await screen.findByRole('dialog');
     await user.type(within(dialog).getByLabelText('Service name'), 'cache');
-    await user.type(within(dialog).getByLabelText('Image'), 'redis:7');
-    await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
-    await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 'id:3', expect.objectContaining({ name: 'cache' })));
+    await user.type(within(dialog).getByLabelText('Image repository'), 'redis');
+    await user.type(within(dialog).getByLabelText('Tag'), '7');
+    await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
+    await user.click(await within(dialog).findByRole('button', { name: 'Create service' }));
+    // both the preview and the create go to the stack id
+    await waitFor(() => expect(api.addService).toHaveBeenCalledTimes(2));
+    expect(api.addService.mock.calls.map((call) => call[1])).toEqual(['id:3', 'id:3']);
+    expect(api.addService).toHaveBeenLastCalledWith('stage', 'id:3', expect.objectContaining({ name: 'cache' }));
   });
 
   it('keeps the dialog on its stack when a poll adds a stack above it', async () => {
@@ -47,9 +52,14 @@ describe('detected stacks', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Add service to edge', hidden: true })).toBeInTheDocument());
     const dialog = await screen.findByRole('dialog');
     await user.type(within(dialog).getByLabelText('Service name'), 'cache');
-    await user.type(within(dialog).getByLabelText('Image'), 'redis:7');
-    await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
-    await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 'id:3', expect.objectContaining({ name: 'cache' })));
+    await user.type(within(dialog).getByLabelText('Image repository'), 'redis');
+    await user.type(within(dialog).getByLabelText('Tag'), '7');
+    await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
+    await user.click(await within(dialog).findByRole('button', { name: 'Create service' }));
+    // both the preview and the create go to the stack id
+    await waitFor(() => expect(api.addService).toHaveBeenCalledTimes(2));
+    expect(api.addService.mock.calls.map((call) => call[1])).toEqual(['id:3', 'id:3']);
+    expect(api.addService).toHaveBeenLastCalledWith('stage', 'id:3', expect.objectContaining({ name: 'cache' }));
   });
 
   it('shows a stack whose compose ps failed with its error', async () => {
