@@ -37,8 +37,10 @@ function extractTagVarName(imageLine) {
 
 // Index of the ':' before a literal tag, or -1: the last ':' must come after the last '/'
 // (else it is a registry port) and the tag must not contain a variable reference.
+// Digest-pinned images (`name@sha256:...`) have no tag to replace: -1.
 function literalTagColon(imageLine) {
   const image = String(imageLine);
+  if (image.includes('@')) return -1;
   const idx = image.lastIndexOf(':');
   if (idx === -1 || idx < image.lastIndexOf('/')) return -1;
   const tag = image.slice(idx + 1);

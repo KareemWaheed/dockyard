@@ -22,7 +22,7 @@ for (const [image, name] of Object.entries(tagForms)) {
 // Literal tag: the ':' after the last '/', with no variable in the tag.
 assert.strictEqual(literalTagColon('${REGISTRY}/app:1.2'), '${REGISTRY}/app'.length);
 assert.strictEqual(literalTagColon('host:5000/app:1'), 'host:5000/app'.length);
-for (const image of ['${REGISTRY}/app', '${REG:-host:5000}/app', 'host:5000/app', 'app', 'repo:v${TAG}', 'app:']) {
+for (const image of ['${REGISTRY}/app', '${REG:-host:5000}/app', 'host:5000/app', 'app', 'repo:v${TAG}', 'app:', 'app@sha256:abc123', 'repo/app:1.2@sha256:abc123']) {
   assert.strictEqual(literalTagColon(image), -1, `${image} has no literal tag`);
 }
 assert.strictEqual(
