@@ -3,7 +3,8 @@ const { spawn } = require('child_process');
 const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const db = require('../db');
 const { connect, exec } = require('../services/ssh');
-const { parseComposePs, parseBatchInspect } = require('../services/docker');
+const { parseBatchInspect } = require('../services/docker');
+const { groupContainers, syncDetectedStacks } = require('../services/stacks');
 const { getNote } = require('../notes');
 const { decryptField } = require('../encryption');
 const { shellQuote } = require('../services/shell');
@@ -16,7 +17,6 @@ router.get('/:env/containers', async (req, res) => {
 
   const server = db.prepare('SELECT * FROM servers WHERE env_key = ?').get(env);
   if (!server) return res.status(404).json({ error: `Unknown environment: ${env}` });
-  const stacks = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
 
   // Build serverCfg in the shape ssh.js / connect() expects
   const sshPassword = decryptField(server.ssh_password);
@@ -33,86 +33,25 @@ router.get('/:env/containers', async (req, res) => {
       passphrase: sshPassphrase || undefined,
     },
   };
-  const dc = composeCmd(server);
-  if (!dc) return res.status(400).json({ error: INVALID_COMPOSE_CMD });
+  if (!composeCmd(server)) return res.status(400).json({ error: INVALID_COMPOSE_CMD });
 
   try {
     const conn = await connect(env, serverCfg);
-    const result = [];
-
-    for (const stack of stacks) {
-      const psOutput = await exec(conn, `${dc} -f ${shellQuote(stack.path)} ps --all --format json`);
-      const containers = parseComposePs(psOutput);
-
-      let inspectMap = {};
-      if (containers.length) {
-        try {
-          const names = containers.map(c => shellQuote(c.name)).join(' ');
-          const inspectOutput = await exec(conn, `docker inspect ${names}`);
-          inspectMap = parseBatchInspect(inspectOutput);
-        } catch {
-          // fall through — containers will have managed: false
-        }
-      }
-
-      let versionInfoCfg = {};
-      try { versionInfoCfg = JSON.parse(stack.version_info_json || '{}'); } catch {}
-
-      // Version info is fetched lazily (on-demand, see POST /:env/:containerName/version-info)
-      // rather than on every poll — it rarely changes and an extra `exec` per configured
-      // service on every 30s refresh doesn't pay for itself.
-      const enriched = containers.map(c => {
-        const info = inspectMap[c.name];
-        const base = info
-          ? { ...c, ...info, note: getNote(env, c.name), stackPath: stack.path, stackName: stack.name }
-          : { ...c, managed: false, env: {}, note: '', stackPath: stack.path, stackName: stack.name };
-
-        if (versionInfoCfg[c.serviceName]?.path) base.hasVersionInfo = true;
-        return base;
-      });
-
-      result.push({ name: stack.name, path: stack.path, containers: enriched });
+    // One `docker ps -a` + one batch inspect for the whole host; containers are grouped into
+    // stacks by their compose labels (services/stacks.js), so stacks need not be registered.
+    const ids = (await exec(conn, 'docker ps -a --no-trunc --format "{{.ID}}"')).split('\n').map((s) => s.trim()).filter(Boolean);
+    let containers = [];
+    if (ids.length) {
+      // No fallback: without labels every container would look standalone.
+      const inspectMap = parseBatchInspect(await exec(conn, `docker inspect ${ids.map(shellQuote).join(' ')}`));
+      containers = Object.entries(inspectMap).map(([name, info]) => ({ name, ...info }));
     }
 
-    // Collect all compose container names to identify standalone ones
-    const composeNames = new Set(result.flatMap(s => s.containers.map(c => c.name)));
+    syncDetectedStacks(db, server.id, containers);
+    const rows = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
+    const { stacks, standalone } = groupContainers(containers, rows, { note: (name) => getNote(env, name) });
 
-    // Fetch ALL containers on the host
-    let standaloneContainers = [];
-    try {
-      const allPsOutput = await exec(conn, 'docker ps -a --format "{{json .}}"');
-      const allLines = allPsOutput.trim().split('\n').filter(Boolean);
-      const allNames = allLines.map(line => {
-        const item = JSON.parse(line);
-        return item.Names || item.Name || '';
-      }).filter(Boolean);
-
-      // Filter out compose-managed containers
-      const standaloneNames = allNames.filter(n => !composeNames.has(n));
-
-      if (standaloneNames.length) {
-        const names = standaloneNames.map(n => shellQuote(n)).join(' ');
-        try {
-          const inspectOutput = await exec(conn, `docker inspect ${names}`);
-          const inspectMap = parseBatchInspect(inspectOutput);
-          standaloneContainers = standaloneNames.map(n => {
-            const info = inspectMap[n];
-            if (info) {
-              return { name: n, ...info, note: getNote(env, n), stackPath: null, stackName: null, standalone: true };
-            }
-            return { name: n, managed: false, env: {}, status: 'unknown', image: '', note: '', stackPath: null, stackName: null, standalone: true };
-          });
-        } catch {
-          standaloneContainers = standaloneNames.map(n => ({
-            name: n, managed: false, env: {}, status: 'unknown', image: '', note: '', stackPath: null, stackName: null, standalone: true,
-          }));
-        }
-      }
-    } catch {
-      // docker ps failed — skip standalone detection
-    }
-
-    res.json({ env, stacks: result, standalone: standaloneContainers });
+    res.json({ env, stacks, standalone });
   } catch (err) {
     res.status(503).json({ error: err.message });
   }
