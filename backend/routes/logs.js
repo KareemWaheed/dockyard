@@ -1,6 +1,6 @@
 const { WebSocketServer } = require("ws");
 const db = require("../db");
-const { connect } = require("../services/ssh");
+const { connect, acquireChannel, releaseChannel } = require("../services/ssh");
 const { subscribeRun } = require("../services/build-manager");
 const {
   subscribeRun: subscribeFlywayRun,
@@ -80,14 +80,39 @@ module.exports = function attachLogs(httpServer) {
     };
 
     let stream;
+    let wsClosed = false;
+    // The stream holds one of the connection's channel slots (see ssh.js) until it ends, fails or
+    // the socket closes, whichever comes first.
+    let release = () => {};
+    ws.on("close", () => {
+      wsClosed = true;
+      try {
+        stream?.destroy?.();
+      } catch {}
+      release();
+    });
     try {
       const conn = await connect(env, serverCfg);
+      await acquireChannel(conn);
+      let released = false;
+      release = () => {
+        if (released) return;
+        released = true;
+        releaseChannel(conn);
+      };
+      if (wsClosed) return release();
       conn.exec(`docker logs --tail=200 -f ${shellQuote(container)}`, (err, s) => {
         if (err) {
+          release();
           ws.send(JSON.stringify({ type: "error", message: err.message }));
           return ws.close();
         }
         stream = s;
+        if (wsClosed) {
+          try { s.destroy?.(); } catch {}
+          return release();
+        }
+        s.on("error", release);
         s.on("data", (d) => {
           if (ws.readyState === 1)
             ws.send(JSON.stringify({ type: "line", text: d.toString() }));
@@ -97,19 +122,15 @@ module.exports = function attachLogs(httpServer) {
             ws.send(JSON.stringify({ type: "line", text: d.toString() }));
         });
         s.on("close", () => {
+          release();
           if (ws.readyState === 1) ws.send(JSON.stringify({ type: "closed" }));
         });
       });
     } catch (err) {
+      release();
       ws.send(JSON.stringify({ type: "error", message: err.message }));
       return ws.close();
     }
-
-    ws.on("close", () => {
-      try {
-        stream?.destroy?.();
-      } catch {}
-    });
   });
 
   // ── Build run log streaming (/ws/builds) ────────────────────────────────

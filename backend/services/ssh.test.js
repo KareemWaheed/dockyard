@@ -67,6 +67,56 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
   // A channel error before the timeout rejects with that error.
   await assert.rejects(exec({ exec(_c, cb) { cb(new Error('channel open failed')); } }, 'x', { timeoutMs: 1000 }), /channel open failed/);
 
+  // At most MAX_CHANNELS_PER_CONNECTION channels at once per connection; the rest queue.
+  {
+    const { MAX_CHANNELS_PER_CONNECTION: max } = require('./ssh');
+    let open = 0;
+    let peak = 0;
+    const pending = [];
+    const conn = {
+      exec(_c, cb) {
+        open += 1;
+        peak = Math.max(peak, open);
+        const ch = new EventEmitter();
+        ch.stderr = new EventEmitter();
+        ch.close = () => {};
+        cb(null, ch);
+        pending.push(() => { open -= 1; ch.emit('data', Buffer.from('ok')); ch.emit('close', 0); });
+      },
+    };
+    const runs = Array.from({ length: max + 4 }, (_, i) => exec(conn, `cmd ${i}`));
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(open, max, 'only max channels open');
+    while (pending.length) { pending.shift()(); await new Promise((r) => setImmediate(r)); }
+    assert.deepStrictEqual(await Promise.all(runs), runs.map(() => 'ok'));
+    assert.strictEqual(peak, max);
+    // a failed command frees its slot too (a leaked slot would hang the loop past max)
+    const failing = { exec(_c, cb) { cb(new Error('channel open failed')); } };
+    for (let i = 0; i < max + 2; i++) await assert.rejects(exec(failing, 'x'), /channel open failed/);
+  }
+
+  // A log stream holding slots (acquireChannel) makes exec wait until it releases one.
+  {
+    const { MAX_CHANNELS_PER_CONNECTION: max, acquireChannel, releaseChannel } = require('./ssh');
+    const conn = {
+      exec(_c, cb) {
+        const ch = new EventEmitter();
+        ch.stderr = new EventEmitter();
+        ch.close = () => {};
+        cb(null, ch);
+        setImmediate(() => { ch.emit('data', Buffer.from('ran')); ch.emit('close', 0); });
+      },
+    };
+    for (let i = 0; i < max; i++) await acquireChannel(conn);
+    let done = false;
+    const run = exec(conn, 'x').then((v) => { done = true; return v; });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(done, false, 'waits while every slot is held');
+    releaseChannel(conn);
+    assert.strictEqual(await run, 'ran');
+    for (let i = 1; i < max; i++) releaseChannel(conn);
+  }
+
   // The default is generous (15 minutes).
   assert.strictEqual(require('./ssh').DEFAULT_EXEC_TIMEOUT_MS, 15 * 60 * 1000);
 

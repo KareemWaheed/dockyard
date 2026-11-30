@@ -53,7 +53,11 @@ const importPayload = {
     env_key: 'prod', name: 'Prod', host: '10.0.0.2', ssh_username: 'ec2-user',
     ssh_password: null, ssh_key_path: null, ssh_key_content: null, ssh_passphrase: null,
     docker_compose_cmd: 'docker compose', aws_sg_id: null,
-    stacks: [{ name: 'Main', path: '/prod/docker-compose.yml' }],
+    stacks: [
+      { name: 'Main', path: '/prod/docker-compose.yml' },
+      { name: 'beta', path: '/prod/beta/docker-compose.yml', auto: 1, hidden: 1, position: 1, project: 'betaproj', version_info_json: '{"api":{"path":"/a","format":"json"}}' },
+      { name: 'Broken', path: '/prod/broken/docker-compose.yml', last_error: 'Command failed (exit 14): no such file' },
+    ],
   }],
   notifications: [],
   app_config: { gitlab: { token: 'xyz' } },
@@ -69,8 +73,13 @@ importConfig(db, importPayload);
 
 assert(db.prepare('SELECT COUNT(*) as n FROM servers').get().n === 1, 'one server after import');
 assert(db.prepare("SELECT env_key FROM servers").get().env_key === 'prod', 'prod server imported');
-assert(db.prepare('SELECT COUNT(*) as n FROM compose_stacks').get().n === 1, 'one stack after import');
-assert(db.prepare('SELECT path FROM compose_stacks').get().path === '/prod/docker-compose.yml', 'stack path imported');
+assert(db.prepare('SELECT COUNT(*) as n FROM compose_stacks').get().n === 3, 'three stacks after import');
+assert(db.prepare('SELECT path FROM compose_stacks ORDER BY id').get().path === '/prod/docker-compose.yml', 'stack path imported');
+const beta = db.prepare("SELECT * FROM compose_stacks WHERE name = 'beta'").get();
+assert(beta.auto === 1 && beta.hidden === 1 && beta.position === 1, 'detected/hidden/position imported');
+assert(JSON.parse(beta.version_info_json).api.format === 'json', 'version info imported');
+assert(beta.project === 'betaproj', 'detected project imported (its -p)');
+assert(db.prepare("SELECT last_error FROM compose_stacks WHERE name = 'Broken'").get().last_error === 'Command failed (exit 14): no such file', 'last_error imported');
 assert(db.prepare('SELECT COUNT(*) as n FROM notifications').get().n === 0, 'notifications cleared');
 const gitlab2 = JSON.parse(db.prepare("SELECT value_json FROM app_config WHERE key='gitlab'").get().value_json);
 assert(gitlab2.token === 'xyz', 'app_config replaced');

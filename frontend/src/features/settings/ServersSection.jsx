@@ -36,8 +36,13 @@ export function serverToForm(s) {
     docker_compose_cmd: s.docker_compose_cmd || 'docker compose', aws_sg_id: s.aws_sg_id || '',
     maintenance_flag_path: s.maintenance_flag_path || '',
     stacks: s.stacks?.length
-      ? s.stacks.map((st) => ({ name: st.name, path: st.path, versionInfo: versionInfoMapToRows(st.versionInfo) }))
+      ? s.stacks.map((st) => ({
+          id: st.id, auto: !!st.auto, hidden: !!st.hidden, lastError: st.last_error || '',
+          name: st.name, path: st.path, versionInfo: versionInfoMapToRows(st.versionInfo),
+        }))
       : [emptyStack()],
+    knownIds: (s.stacks || []).map((st) => st.id).filter((id) => id != null),
+    deletedIds: [],
   };
 }
 
@@ -65,9 +70,16 @@ export function formToBody(form) {
     docker_compose_cmd: form.docker_compose_cmd,
     aws_sg_id: form.aws_sg_id || null,
     maintenance_flag_path: form.maintenance_flag_path || null,
-    stacks: form.stacks.filter((s) => s.name && s.path).map((s) => ({
+    // id keeps the row (and its place) on save; detected rows are kept even with an empty name.
+    stacks: form.stacks.filter((s) => s.path && (s.name || s.auto)).map((s) => ({
+      ...(s.id != null && { id: s.id }),
       name: s.name, path: s.path, versionInfo: versionInfoRowsToMap(s.versionInfo),
+      ...(s.hidden && { hidden: true }),
     })),
+    // The server deletes only rows this form knew about (a manual row left out) or removed
+    // (deletedIds), never a stack detected after the form was opened.
+    knownIds: form.knownIds || [],
+    deletedIds: form.deletedIds || [],
   };
 }
 
@@ -75,6 +87,16 @@ function ServerForm({ form, setForm, editing }) {
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
   const setStack = (i, patch) => setForm((f) => ({ ...f, stacks: f.stacks.map((s, idx) => (idx === i ? { ...s, ...patch } : s)) }));
   const setVi = (i, j, k, v) => setStack(i, { versionInfo: form.stacks[i].versionInfo.map((r, idx) => (idx === j ? { ...r, [k]: v } : r)) });
+  // A removed detected stack is sent in deletedIds: the server deletes it, or hides it when its
+  // latest poll still saw containers (it would be detected again).
+  const removeStack = (i) => {
+    const st = form.stacks[i];
+    setForm((f) => ({
+      ...f,
+      stacks: f.stacks.filter((_, idx) => idx !== i),
+      deletedIds: st.auto && st.id != null ? [...(f.deletedIds || []), st.id] : f.deletedIds,
+    }));
+  };
 
   return (
     <>
@@ -137,19 +159,34 @@ function ServerForm({ form, setForm, editing }) {
           </Button>
         </div>
         {form.stacks.map((st, i) => (
-          <fieldset key={i} className="space-y-3 rounded-lg border p-3">
+          <fieldset key={st.id ?? `new-${i}`} className={`space-y-3 rounded-lg border p-3${st.hidden ? ' opacity-60' : ''}`}>
             <legend className="sr-only">Stack {i + 1}</legend>
             <div className="flex items-end gap-2">
               <Field label="Stack name" htmlFor={`stack-${i}-name`} className="w-1/3">
                 <Input id={`stack-${i}-name`} className="h-10" placeholder="Main" value={st.name} onChange={(e) => setStack(i, { name: e.target.value })} />
               </Field>
               <Field label="Compose file path" htmlFor={`stack-${i}-path`} className="flex-1">
-                <Input id={`stack-${i}-path`} className="h-10 font-mono" placeholder="/app/docker-compose.yml" value={st.path} onChange={(e) => setStack(i, { path: e.target.value })} />
+                <Input id={`stack-${i}-path`} className="h-10 font-mono" placeholder="/app/docker-compose.yml" value={st.path} readOnly={st.auto} onChange={(e) => setStack(i, { path: e.target.value })} />
               </Field>
-              <Button type="button" variant="ghost" size="icon" className="size-10 shrink-0" aria-label={`Remove stack ${st.name || i + 1}`} onClick={() => setForm((f) => ({ ...f, stacks: f.stacks.filter((_, idx) => idx !== i) }))}>
+              {st.auto && (
+                <label className="flex h-10 shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                  <Switch aria-label={`Hide stack ${st.name || i + 1}`} checked={!!st.hidden} onCheckedChange={(v) => setStack(i, { hidden: v })} />
+                  Hide
+                </label>
+              )}
+              <Button type="button" variant="ghost" size="icon" className="size-10 shrink-0" aria-label={`Remove stack ${st.name || i + 1}`} onClick={() => removeStack(i)}>
                 <Trash2 className="size-4" />
               </Button>
             </div>
+            {!st.auto && st.lastError && (
+              <p className="text-xs text-bad">Last poll error: {st.lastError}</p>
+            )}
+            {st.auto && (
+              <p className="text-xs text-muted-foreground">
+                <Tag>detected</Tag> found from the containers’ compose labels; the path can’t be changed. Hide it to keep it off the dashboard;
+                removing it deletes it once its containers are gone; while they run it is hidden instead, since it would be detected again.
+              </p>
+            )}
             <div className="space-y-2 rounded-md bg-muted/50 p-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs text-muted-foreground">Version info (optional) — where each service keeps its build metadata</span>

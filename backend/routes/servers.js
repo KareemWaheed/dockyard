@@ -4,6 +4,8 @@ const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const db = require('../db');
 const { connect, exec } = require('../services/ssh');
 const { parseComposePs, parseBatchInspect } = require('../services/docker');
+const { groupContainers, syncDetectedStacks } = require('../services/stacks');
+const { recordOccupied, clearOccupied } = require('../services/stack-presence');
 const { getNote } = require('../notes');
 const { decryptField } = require('../encryption');
 const { shellQuote } = require('../services/shell');
@@ -11,12 +13,74 @@ const { rejectDisabledEnv } = require('../services/server-enabled');
 
 router.param('env', rejectDisabledEnv);
 
+const firstLine = (text) => String(text || '').trim().split('\n')[0];
+
+// The line that explains a failed command: the first non-empty line that is not a Compose warning
+// (Compose prints warnings such as "`version` is obsolete" before the real error).
+const errorLine = (text) => {
+  const lines = String(text || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  return lines.find((l) => !/level=warn|^WARN\[/i.test(l)) || lines[0] || '';
+};
+
+// The dashboard poll must not inherit the 15-minute deploy limit of `exec`.
+const POLL_PS_TIMEOUT_MS = 30000;
+
+// One manual stack's `compose ps` (as before stack detection). A channel that could not open
+// (no exit code, not a timeout) is retried once; a timeout is not retried. Returns { list } or
+// { error, exitCode }: `error` is one line only (the full text goes to the server log).
+async function manualPs(conn, dc, row) {
+  const cmd = `${dc} -f ${shellQuote(row.path)} ps --all --format json`;
+  let err;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return { list: parseComposePs(await exec(conn, cmd, { timeoutMs: POLL_PS_TIMEOUT_MS })) };
+    } catch (e) {
+      err = e;
+      if (e.exitCode != null || e.timedOut) break;
+    }
+  }
+  console.error(`compose ps failed for stack ${row.id} (${row.path}):`, err.message);
+  const detail = err.exitCode != null ? errorLine(String(err.message).replace(/^Command failed \(exit \d+\):\s*/, '')) : '';
+  return { error: detail ? `Command failed (exit ${err.exitCode}): ${detail}` : firstLine(err.message), exitCode: err.exitCode ?? null };
+}
+
+// Every container on the host, inspected in one call. A container that went away after `ps`
+// (e.g. during a recreate) makes `docker inspect` exit 1, but it still prints the others: that
+// output is used. Output that does not parse lists again once; after that the poll fails with
+// inspect's own error (without labels every container would look standalone).
+async function listContainers(conn) {
+  const once = async () => {
+    const ids = (await exec(conn, 'docker ps -a --no-trunc --format "{{.ID}}"')).split('\n').map((s) => s.trim()).filter(Boolean);
+    if (!ids.length) return [];
+    let out;
+    let stderr = '';
+    try {
+      out = await exec(conn, `docker inspect ${ids.map(shellQuote).join(' ')}`);
+    } catch (err) {
+      if (err.stdout === undefined) throw err;
+      out = err.stdout;
+      stderr = (err.stderr || '').trim();
+    }
+    try {
+      return Object.entries(parseBatchInspect(out)).map(([name, info]) => ({ name, ...info }));
+    } catch (parseErr) {
+      // Never the output itself: inspect data holds env vars and args (credentials).
+      throw new Error(`docker inspect output could not be read (${parseErr.message}; ${out.length} bytes)${stderr ? `: ${firstLine(stderr)}` : ''}`);
+    }
+  };
+  try {
+    return await once();
+  } catch (err) {
+    if (!/^docker inspect output could not be read/.test(err.message)) throw err;
+    return once();
+  }
+}
+
 router.get('/:env/containers', async (req, res) => {
   const { env } = req.params;
 
   const server = db.prepare('SELECT * FROM servers WHERE env_key = ?').get(env);
   if (!server) return res.status(404).json({ error: `Unknown environment: ${env}` });
-  const stacks = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
 
   // Build serverCfg in the shape ssh.js / connect() expects
   const sshPassword = decryptField(server.ssh_password);
@@ -33,87 +97,36 @@ router.get('/:env/containers', async (req, res) => {
       passphrase: sshPassphrase || undefined,
     },
   };
-  const dc = composeCmd(server);
-  if (!dc) return res.status(400).json({ error: INVALID_COMPOSE_CMD });
+  if (!composeCmd(server)) return res.status(400).json({ error: INVALID_COMPOSE_CMD });
 
   try {
     const conn = await connect(env, serverCfg);
-    const result = [];
-
-    for (const stack of stacks) {
-      const psOutput = await exec(conn, `${dc} -f ${shellQuote(stack.path)} ps --all --format json`);
-      const containers = parseComposePs(psOutput);
-
-      let inspectMap = {};
-      if (containers.length) {
-        try {
-          const names = containers.map(c => shellQuote(c.name)).join(' ');
-          const inspectOutput = await exec(conn, `docker inspect ${names}`);
-          inspectMap = parseBatchInspect(inspectOutput);
-        } catch {
-          // fall through — containers will have managed: false
-        }
-      }
-
-      let versionInfoCfg = {};
-      try { versionInfoCfg = JSON.parse(stack.version_info_json || '{}'); } catch {}
-
-      // Version info is fetched lazily (on-demand, see POST /:env/:containerName/version-info)
-      // rather than on every poll — it rarely changes and an extra `exec` per configured
-      // service on every 30s refresh doesn't pay for itself.
-      const enriched = containers.map(c => {
-        const info = inspectMap[c.name];
-        const base = info
-          ? { ...c, ...info, note: getNote(env, c.name), stackPath: stack.path, stackName: stack.name }
-          : { ...c, managed: false, env: {}, note: '', stackPath: stack.path, stackName: stack.name };
-
-        if (versionInfoCfg[c.serviceName]?.path) base.hasVersionInfo = true;
-        return base;
-      });
-
-      result.push({ name: stack.name, path: stack.path, containers: enriched });
+    const dc = composeCmd(server);
+    // Manual rows work as they always have: their containers are what `compose ps` lists.
+    // A failed ps is shown on that stack and kept as the row's last_error (shown in Settings,
+    // also for hidden rows). ssh.exec limits how many run at once on the connection.
+    const manualRows = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ? AND auto = 0').all(server.id);
+    const manual = new Map();
+    await Promise.all(manualRows.map(async (row) => manual.set(row.id, await manualPs(conn, dc, row))));
+    const setError = db.prepare('UPDATE compose_stacks SET last_error = ? WHERE id = ?');
+    for (const row of manualRows) {
+      const error = manual.get(row.id).error || null;
+      if (error !== (row.last_error ?? null)) setError.run(error, row.id);
     }
 
-    // Collect all compose container names to identify standalone ones
-    const composeNames = new Set(result.flatMap(s => s.containers.map(c => c.name)));
+    // Every other container: one `docker ps -a` + one batch inspect for the whole host, grouped
+    // into detected stacks by their compose labels (services/stacks.js).
+    const containers = await listContainers(conn);
 
-    // Fetch ALL containers on the host
-    let standaloneContainers = [];
-    try {
-      const allPsOutput = await exec(conn, 'docker ps -a --format "{{json .}}"');
-      const allLines = allPsOutput.trim().split('\n').filter(Boolean);
-      const allNames = allLines.map(line => {
-        const item = JSON.parse(line);
-        return item.Names || item.Name || '';
-      }).filter(Boolean);
+    syncDetectedStacks(db, server.id, containers, manual);
+    const rows = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
+    const { stacks, standalone, occupied } = groupContainers(containers, rows, { note: (name) => getNote(env, name), manual });
+    recordOccupied(server.id, occupied);
 
-      // Filter out compose-managed containers
-      const standaloneNames = allNames.filter(n => !composeNames.has(n));
-
-      if (standaloneNames.length) {
-        const names = standaloneNames.map(n => shellQuote(n)).join(' ');
-        try {
-          const inspectOutput = await exec(conn, `docker inspect ${names}`);
-          const inspectMap = parseBatchInspect(inspectOutput);
-          standaloneContainers = standaloneNames.map(n => {
-            const info = inspectMap[n];
-            if (info) {
-              return { name: n, ...info, note: getNote(env, n), stackPath: null, stackName: null, standalone: true };
-            }
-            return { name: n, managed: false, env: {}, status: 'unknown', image: '', note: '', stackPath: null, stackName: null, standalone: true };
-          });
-        } catch {
-          standaloneContainers = standaloneNames.map(n => ({
-            name: n, managed: false, env: {}, status: 'unknown', image: '', note: '', stackPath: null, stackName: null, standalone: true,
-          }));
-        }
-      }
-    } catch {
-      // docker ps failed — skip standalone detection
-    }
-
-    res.json({ env, stacks: result, standalone: standaloneContainers });
+    res.json({ env, stacks, standalone });
   } catch (err) {
+    // Which stacks have containers is unknown now: Settings Remove hides instead of deleting.
+    clearOccupied(server.id);
     res.status(503).json({ error: err.message });
   }
 });

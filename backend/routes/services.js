@@ -8,19 +8,20 @@ const { composeCmd, INVALID_COMPOSE_CMD } = require('../services/validate');
 const { applyComposeChange } = require('../services/compose-apply');
 const { rejectDisabledEnv } = require('../services/server-enabled');
 const { withStackLock, stackLockKey } = require('../services/stack-lock');
+const { resolveStackRef, isMultiFile, rowFiles, composeProject } = require('../services/stacks');
 
 router.param('env', rejectDisabledEnv);
 
-// POST /api/services/:env/:stackIdx
+// POST /api/services/:env/:stackRef — `id:<n>`, an absolute path, or an index (rows in id order)
 // body: { name, image, ports, environment, restart }
 router.post('/:env/:stackIdx', async (req, res) => {
   const { env, stackIdx } = req.params;
   const server = db.prepare('SELECT * FROM servers WHERE env_key = ?').get(env);
   if (!server) return res.status(404).json({ error: `Unknown env: ${env}` });
 
-  const stacks = db.prepare('SELECT * FROM compose_stacks WHERE server_id = ?').all(server.id);
-  const stack = stacks[parseInt(stackIdx)];
+  const stack = resolveStackRef(db, server.id, stackIdx);
   if (!stack) return res.status(404).json({ error: 'Stack not found' });
+  if (isMultiFile(stack)) return res.status(400).json({ error: `This stack uses several compose files (${rowFiles(stack).join(', ')}); Dockyard only edits single-file stacks. Edit it by hand.` });
 
   const serverCfg = {
     host: server.host,
@@ -45,7 +46,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
       const composeContent = await readFile(conn, stack.path);
       const updated = appendService(composeContent, { name, image, ports, environment, restart });
       await applyComposeChange({ conn, exec, readFile, writeFile }, {
-        dc, stackPath: stack.path,
+        dc, stackPath: stack.path, project: composeProject(stack),
         files: [{ path: stack.path, previous: composeContent, next: updated }],
         upArgs: shellQuote(name),
       });

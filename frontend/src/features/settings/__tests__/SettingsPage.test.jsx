@@ -43,6 +43,57 @@ describe('Settings', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
+  it('shows a detected stack read-only and saves it hidden', async () => {
+    api.fetchSettingsServers.mockResolvedValue([{ ...server, stacks: [
+      ...server.stacks,
+      { id: 9, name: 'beta', path: '/home/ec2-user/stacks/beta/docker-compose.yml', auto: 1, hidden: 0, versionInfo: {} },
+    ] }]);
+    api.updateSettingsServer.mockResolvedValue({ ok: true });
+    renderApp('/settings/servers');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Edit stage' }));
+    const sheet = await screen.findByRole('dialog', { name: 'Edit stage' });
+    const paths = within(sheet).getAllByLabelText('Compose file path');
+    expect(paths[0]).not.toHaveAttribute('readonly');
+    expect(paths[1]).toHaveAttribute('readonly');
+    await user.click(within(sheet).getByRole('switch', { name: 'Hide stack beta' }));
+    await user.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.updateSettingsServer).toHaveBeenCalledWith(3, expect.objectContaining({
+      stacks: [
+        expect.objectContaining({ id: 1, name: 'Main' }),
+        { id: 9, name: 'beta', path: '/home/ec2-user/stacks/beta/docker-compose.yml', versionInfo: {}, hidden: true },
+      ],
+      knownIds: [1, 9],
+      deletedIds: [],
+    })));
+  });
+
+  it('shows the last poll error of a manual stack', async () => {
+    api.fetchSettingsServers.mockResolvedValue([{ ...server, stacks: [{ ...server.stacks[0], hidden: 1, last_error: 'Command failed (exit 14): no such file' }] }]);
+    renderApp('/settings/servers');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Edit stage' }));
+    const sheet = await screen.findByRole('dialog', { name: 'Edit stage' });
+    expect(within(sheet).getByText('Last poll error: Command failed (exit 14): no such file')).toBeInTheDocument();
+  });
+
+  it('sends a removed detected stack (hidden or not) in deletedIds', async () => {
+    api.fetchSettingsServers.mockResolvedValue([{ ...server, stacks: [
+      ...server.stacks,
+      { id: 9, name: 'beta', path: '/home/ec2-user/stacks/beta/docker-compose.yml', auto: 1, hidden: 1, versionInfo: {} },
+    ] }]);
+    api.updateSettingsServer.mockResolvedValue({ ok: true });
+    renderApp('/settings/servers');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Edit stage' }));
+    const sheet = await screen.findByRole('dialog', { name: 'Edit stage' });
+    await user.click(within(sheet).getByRole('button', { name: 'Remove stack beta' }));
+    await user.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.updateSettingsServer).toHaveBeenCalledWith(3, expect.objectContaining({
+      stacks: [expect.objectContaining({ id: 1, name: 'Main' })], deletedIds: [9], knownIds: [1, 9],
+    })));
+  });
+
   it('removes a server only after confirmation', async () => {
     api.deleteSettingsServer.mockResolvedValue({ ok: true });
     renderApp('/settings/servers');
@@ -117,7 +168,20 @@ describe('settings helpers', () => {
   it('round-trips a server through the form', () => {
     const body = formToBody(serverToForm(server));
     expect(body).toMatchObject({ env_key: 'stage', ssh_password: 'pw', ssh_key_content: null, ssh_passphrase: null });
-    expect(body.stacks).toEqual([{ name: 'Main', path: '/srv/app/docker-compose.yml', versionInfo: { api: { path: '/app/git.properties', format: 'properties' } } }]);
+    expect(body.stacks).toEqual([{ id: 1, name: 'Main', path: '/srv/app/docker-compose.yml', versionInfo: { api: { path: '/app/git.properties', format: 'properties' } } }]);
+  });
+
+  it('keeps detected stacks with their id and hidden flag', () => {
+    const detected = { ...server, stacks: [
+      { id: 7, name: '', path: '/srv/beta/docker-compose.yml', auto: 1, hidden: 1, versionInfo: {} },
+      { id: 8, name: 'Edge', path: '/srv/edge/docker-compose.yml', auto: 1, hidden: 0, versionInfo: {} },
+    ] };
+    const form = serverToForm(detected);
+    expect(form.stacks[0]).toMatchObject({ id: 7, auto: true, hidden: true });
+    expect(formToBody(form).stacks).toEqual([
+      { id: 7, name: '', path: '/srv/beta/docker-compose.yml', versionInfo: {}, hidden: true },
+      { id: 8, name: 'Edge', path: '/srv/edge/docker-compose.yml', versionInfo: {} },
+    ]);
   });
 
   it('makes unique project keys and parses comma lists', () => {
