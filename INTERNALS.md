@@ -541,6 +541,7 @@ Every write is one command (`ssh.writeFileCommand`), with the new content sent o
 tmp=$(mktemp) || exit 1
 bak=$(mktemp) || { rm -f -- "$tmp"; exit 1; }
 cleanup() { rm -f -- "$tmp" "$bak"; }
+trap 'cleanup; exit 1' HUP INT TERM
 if ! cat > "$tmp"; then cleanup; exit 1; fi
 if [ "$(wc -c < "$tmp" | tr -d ' ')" != 'N' ]; then echo "short write: received a different size than the N bytes sent; the file was not changed" >&2; cleanup; exit 1; fi
 had=0; if [ -e '/path/to/file' ]; then cat '/path/to/file' > "$bak" || { echo "could not save the current file before writing; it was not changed" >&2; cleanup; exit 1; }; had=1; fi
@@ -553,7 +554,7 @@ cleanup; exit 0
 3. **Save the current file:** when the target exists, its content is first copied to a second private temp file; if that fails, nothing is written.
 4. **Copy in place:** `cat "$tmp" > target` rewrites the existing file, so it keeps its inode, owner, group, mode, hard links and bind mounts; a symlinked target is written through.
 5. **Restore on failure:** if that copy fails part-way (disk full, I/O error), the saved content is put back; a target that did not exist before is removed.
-6. **Exit status:** both temp files are removed on every path; the command exits 0 only when the new content is in place, 1 otherwise (the message is on stderr and fails the action).
+6. **Exit status:** both temp files are removed on every path, also when the shell is killed (a `trap` on HUP/INT/TERM covers a dropped connection or Dockyard's timeout closing the channel, so no copy of a `.env` is left in `$TMPDIR`); the command exits 0 only when the new content is in place, 1 otherwise (the message is on stderr and fails the action).
 
 Needs only POSIX tools (`mktemp`, `cat`, `wc`, `tr`) and a writable `$TMPDIR`.
 

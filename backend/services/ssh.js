@@ -158,6 +158,9 @@ function writeFileCommand(remotePath, byteLength) {
     'tmp=$(mktemp) || exit 1',
     'bak=$(mktemp) || { rm -f -- "$tmp"; exit 1; }',
     'cleanup() { rm -f -- "$tmp" "$bak"; }',
+    // A killed shell (dropped connection: SIGHUP; Dockyard's timeout closing the channel) must not
+    // leave copies of the content (maybe secrets) in $TMPDIR.
+    "trap 'cleanup; exit 1' HUP INT TERM",
     `if ! cat > "$tmp"; then cleanup; exit 1; fi`,
     `if [ "$(wc -c < "$tmp" | tr -d ' ')" != '${n}' ]; then echo "short write: received a different size than the ${n} bytes sent; the file was not changed" >&2; cleanup; exit 1; fi`,
     `had=0; if [ -e ${p} ]; then cat ${p} > "$bak" || { echo "could not save the current file before writing; it was not changed" >&2; cleanup; exit 1; }; had=1; fi`,
