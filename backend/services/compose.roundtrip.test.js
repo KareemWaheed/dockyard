@@ -128,7 +128,15 @@ assert.strictEqual(
   'removing the managed label only removes that line',
 );
 
-// --- Refusals instead of silent damage.
+// --- Duplicate managed labels: enabling keeps the first one's position as =true, drops the rest.
+const dupLabels = 'services:\n  web:\n    image: web:1\n    labels:\n      - com.dockyard.managed=false\n      - keep=1\n      - com.dockyard.managed=false\n';
+assert.strictEqual(
+  setManagedLabelInCompose(dupLabels, 'web', true),
+  'services:\n  web:\n    image: web:1\n    labels:\n      - com.dockyard.managed=true\n      - keep=1\n',
+  'duplicate managed labels normalised on enable',
+);
+
+
 const withAlias = 'x-env: &env\n  - A=1\nservices:\n  web:\n    image: web:1\n    environment: *env\n';
 assert.throws(() => addEnvVarToCompose(withAlias, 'web', 'A', '2'), /alias/, 'aliased environment is not mutated');
 const withMerge = 'x-base: &base\n  labels:\n    - keep=1\nservices:\n  web:\n    <<: *base\n    image: web:1\n';

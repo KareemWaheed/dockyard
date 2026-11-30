@@ -215,9 +215,14 @@ function setManagedLabelInCompose(composeContent, serviceName, enabled) {
     const matches = labels.items.filter(isKey);
     if (enabled) {
       if (matches.length === 0) labels.add(doc.createNode(`${KEY}=true`));
-      else if (matches.length === 1 && matches[0].value !== `${KEY}=true`) {
+      else if (matches.length === 1) {
+        if (matches[0].value === `${KEY}=true`) return composeContent;
         return replaceScalar(composeContent, doc, matches[0], `${KEY}=true`, labels.flow);
-      } else return composeContent;
+      } else {
+        // Duplicates: keep the first one's position as =true, drop the rest.
+        matches[0].value = `${KEY}=true`;
+        labels.items = labels.items.filter((item) => !isKey(item) || item === matches[0]);
+      }
     } else {
       if (matches.length === 0) return composeContent;
       labels.items = labels.items.filter((item) => !isKey(item));
