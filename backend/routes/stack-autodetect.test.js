@@ -239,7 +239,7 @@ server.listen(0, async () => {
       stacks: [
         { id: autoRow.id, name: 'App (prod)', path: '/changed/should/be/ignored.yml', hidden: true, versionInfo: {} },
         { id: beta.id, name: 'Beta renamed', path: BETA, versionInfo: {} },
-        { name: 'New', path: '/srv/new/docker-compose.yml', versionInfo: {} },
+        { name: 'New', path: '/srv/manual-new/docker-compose.yml', versionInfo: {} },
         // no id but an existing path (normalised): the row is kept
         { name: 'Later 2', path: '/srv/later/./docker-compose.yml', versionInfo: {} },
         { id: infra.id, name: infra.name, path: infra.path, versionInfo: {} },
@@ -269,12 +269,32 @@ server.listen(0, async () => {
     assert.strictEqual(get(fresh), undefined, 'no containers: deleted');
     assert.strictEqual(get(infra.id).hidden, 1, 'still has containers: hidden instead');
 
-    // detected -> manual in one save: remove the detected row and add its file by hand
+    const asEntries = (list) => list.map((s) => ({ id: s.id, name: s.name, path: s.path, hidden: !!s.hidden, versionInfo: {} }));
+    // an id that no longer exists (stale form) is refused, not inserted as a new manual row
+    const staleSave = await json(`/settings/servers/${sid}`, 'PUT', serverBody({
+      knownIds: after.map((s) => s.id),
+      stacks: [...asEntries(after), { id: 999999, name: 'gone', path: MULTI, versionInfo: {} }],
+    }));
+    assert.strictEqual(staleSave.status, 409);
+    assert.deepStrictEqual(rows(), after, 'nothing saved');
+
+    // a manual entry for a detected stack's file without removing that stack: refused
+    const secondInfra = after.find((s) => s.path === INFRA && s.auto === 1 && s.id !== infra.id);
+    const collide = await json(`/settings/servers/${sid}`, 'PUT', serverBody({
+      knownIds: after.map((s) => s.id),
+      stacks: [...asEntries(after.filter((s) => s.id !== infra.id)), { name: 'Infra (manual)', path: INFRA, versionInfo: {} }],
+      deletedIds: [infra.id], // but not the second project's row for the same file
+    }));
+    assert.strictEqual(collide.status, 400, JSON.stringify(collide.body));
+    assert.match(collide.body.error, /is the detected stack "infra \(infra\)"; remove it in the same save/);
+    assert.deepStrictEqual(rows(), after, 'nothing saved');
+
+    // detected -> manual in one save: remove the detected rows and add their file by hand
     const put2c = await json(`/settings/servers/${sid}`, 'PUT', serverBody({
       knownIds: after.map((s) => s.id),
-      stacks: [...after.filter((s) => s.id !== infra.id).map((s) => ({ id: s.id, name: s.name, path: s.path, hidden: !!s.hidden, versionInfo: {} })),
+      stacks: [...asEntries(after.filter((s) => s.id !== infra.id && s.id !== secondInfra.id)),
         { name: 'Infra (manual)', path: INFRA, versionInfo: {} }],
-      deletedIds: [infra.id],
+      deletedIds: [infra.id, secondInfra.id],
     }));
     assert.strictEqual(put2c.status, 200, JSON.stringify(put2c.body));
     after = rows();
@@ -318,7 +338,7 @@ ${calls.join('\n')}`);
     const put3 = await json(`/settings/servers/${sid}`, 'PUT', serverBody({
       knownIds: after.map((s) => s.id),
       stacks: [
-        { name: 'Takes the old path', path: '/srv/new/docker-compose.yml', versionInfo: {} },
+        { name: 'Takes the old path', path: '/srv/manual-new/docker-compose.yml', versionInfo: {} },
         { id: newRow.id, name: 'New moved', path: '/srv/moved/docker-compose.yml', versionInfo: {} },
         ...after.filter((s) => s.id !== newRow.id).map((s) => ({ id: s.id, name: s.name, path: s.path, hidden: !!s.hidden, versionInfo: {} })),
       ],
