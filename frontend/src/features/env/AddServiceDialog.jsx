@@ -83,6 +83,8 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
       onOpenChange(false);
     } catch (err) {
       setError(err.message);
+      // The preview may no longer match the files (e.g. a stale snapshot): back to Preview.
+      setPreviewed(null);
     } finally {
       setBusy(false);
     }
@@ -117,7 +119,7 @@ export function AddServiceDialog({ env, stackIdx, stackName, existing, open, onO
             <div className="space-y-1.5"><Label htmlFor="svc-image">Image repository</Label><Input id="svc-image" placeholder="${IMAGE_HOST}/name" className="font-mono" value={form.repo} onChange={(e) => update({ repo: e.target.value })} /></div>
             <div className="space-y-1.5"><Label htmlFor="svc-tag">Tag</Label><Input id="svc-tag" placeholder="stage-12" className="font-mono" value={form.tag} onChange={(e) => update({ tag: e.target.value })} /></div>
           </div>
-          <p className="text-xs text-muted-foreground">The tag is stored in the stack&apos;s .env as TAG_&lt;SERVICE&gt;; the compose file references it.</p>
+          <p className="text-xs text-muted-foreground">The tag is stored in the stack&apos;s .env as TAG_&lt;SERVICE&gt; and the compose file references it; when that .env cannot be used, the tag is written inline (the preview says why).</p>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="svc-restart">Restart policy</Label>

@@ -144,6 +144,36 @@ describe('AddServiceDialog', { timeout: 20000 }, () => {
     expect(await within(dialog).findByText(/TAG_BETA_BACKEND is already set/)).toBeInTheDocument();
     expect(within(dialog).queryByRole('button', { name: 'Create service' })).toBeNull();
   });
+
+  it('goes back to Preview when Create is refused (e.g. the files changed since the preview)', async () => {
+    api.addService.mockImplementation(async (_e, _i, body) => {
+      if (body.dryRun) return { ok: true, preview: { ...previewResponse.preview, snapshot: 'old' } };
+      throw new Error("The stack's files changed since the preview; nothing was written. Preview again");
+    });
+    const { dialog, user, onOpenChange } = renderDialog();
+    await fillBasics(user, dialog);
+    await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
+    await user.click(await within(dialog).findByRole('button', { name: 'Create service' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(/files changed since the preview/);
+    expect(within(dialog).queryByRole('region', { name: 'Preview' })).toBeNull();
+    expect(within(dialog).getByRole('button', { name: 'Preview' })).toBeEnabled();
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+    // a new preview, then Create again
+    api.addService.mockImplementation(async (_e, _i, body) => (body.dryRun ? { ok: true, preview: { ...previewResponse.preview, snapshot: 'new' } } : { ok: true }));
+    await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
+    await user.click(await within(dialog).findByRole('button', { name: 'Create service' }));
+    await waitFor(() => expect(api.addService).toHaveBeenLastCalledWith('stage', 0, expect.objectContaining({ snapshot: 'new' })));
+  });
+
+  it('shows why the tag is written inline', async () => {
+    api.addService.mockImplementation(async (_e, _i, body) => (body.dryRun
+      ? { ok: true, preview: { yaml: 'x: {}', env: [], note: 'The tag is written inline (image: reg/namaa-web-apis:stage-12) because service legacy loads it through env_file, so every new .env variable would reach it too.' } }
+      : { ok: true }));
+    const { dialog, user } = renderDialog();
+    await fillBasics(user, dialog);
+    await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
+    expect(await within(dialog).findByRole('region', { name: 'Preview' })).toHaveTextContent(/The tag is written inline \(image: reg\/namaa-web-apis:stage-12\) because service legacy loads it through env_file/);
+  });
   it('disables the form while a preview runs and drops a preview answered after an edit', async () => {
     let answer;
     api.addService.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
