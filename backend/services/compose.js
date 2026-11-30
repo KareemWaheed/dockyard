@@ -1,5 +1,6 @@
 const yaml = require('js-yaml');
 const YAML = require('yaml');
+const { isDeepStrictEqual } = require('util');
 
 // 'env' when the tag is a variable (the .env file holds it), else 'compose' (the tag is
 // literal text in the compose file, even if the registry or name use variables).
@@ -73,19 +74,56 @@ function stringifyEnvFile(vars) {
 // aliases survive. A changed scalar is spliced into the original text, so the
 // rest of the file stays byte-for-byte the same; structural changes (adding or
 // removing an entry) re-serialise the document, keeping comments and anchors.
+//
+// Docker Compose reads YAML with go-yaml, which keeps YAML 1.1 meanings: `0440` is octal
+// (288), `yes`/`on` are booleans. Parsing as YAML 1.2 would read `mode: 0440` as 440 and
+// write it back that way. go-yaml has no 1.1 sexagesimal numbers though (`- 8080:80` stays
+// a string), so those tags are left out: the `yaml` package would otherwise rewrite
+// `1:20` as `01:20`.
+const YAML_OPTIONS = { version: '1.1', customTags: (tags) => tags.filter((t) => t.format !== 'TIME') };
+
 function parseComposeDoc(content) {
-  const doc = YAML.parseDocument(content);
+  const doc = YAML.parseDocument(content, YAML_OPTIONS);
   if (doc.errors.length) throw new Error(`Cannot parse compose file: ${doc.errors[0].message}`);
   return doc;
 }
 
+function composeToJS(doc) {
+  return doc.toJS({ maxAliasCount: -1 });
+}
+
+// Last check before anything is written: the new text, read back, must hold exactly the
+// edited document. Anything else (a number, boolean or date changing meaning when written
+// back) is refused rather than deployed.
+function checkedOutput(doc, out) {
+  const again = YAML.parseDocument(out, YAML_OPTIONS);
+  if (again.errors.length || !isDeepStrictEqual(composeToJS(again), composeToJS(doc))) {
+    throw new Error('Rewriting the compose file would change other settings too; nothing was written. Make this change by hand.');
+  }
+  return out;
+}
+
 function stringifyComposeDoc(doc, original) {
-  return doc.toString({
+  let out = doc.toString({
     lineWidth: 0,
     // Keep the file's own style for `key:\n- item` vs `key:\n  - item` and `[ a ]` vs `[a]`.
     indentSeq: !/^( *)[^\s#-][^\n]*:[ \t]*(#[^\n]*)?\r?\n\1- /m.test(original),
     flowCollectionPadding: /:[ \t]*[[{] /.test(original),
   });
+  // Keep Windows line endings and a byte order mark when the file had them.
+  if (original.includes('\r\n')) out = out.replace(/\r?\n/g, '\r\n');
+  if (original.startsWith('\uFEFF') && !out.startsWith('\uFEFF')) out = `\uFEFF${out}`;
+  return checkedOutput(doc, out);
+}
+
+// Under YAML 1.1 a merge key `<<` is parsed as a special key (a Symbol), so look for it
+// by its source text rather than with map.has('<<').
+function isMergeKey(key) {
+  return YAML.isScalar(key) && (key.value === '<<' || (typeof key.value === 'symbol' && key.value.description === '<<'));
+}
+
+function hasMerge(map) {
+  return map.items.some((pair) => isMergeKey(pair.key));
 }
 
 function getServiceNode(doc, serviceName) {
@@ -100,7 +138,7 @@ function getOwnCollection(service, serviceName, key) {
   let node = service.get(key, true);
   if (YAML.isScalar(node) && node.value == null) node = null; // `key:` with no value
   if (YAML.isAlias(node)) throw new Error(`${key} of ${serviceName} is a YAML alias; edit the anchored definition instead`);
-  if (node == null && service.has('<<')) {
+  if (node == null && hasMerge(service)) {
     throw new Error(`${serviceName} inherits settings through '<<'; add ${key} to it by hand`);
   }
   return node;
@@ -120,7 +158,7 @@ function refuseAliasedItem(doc, seq, isKeyValue, what) {
 // A map entry that is an alias, or a map that merges with '<<', cannot be edited without
 // shadowing or unmasking the anchored definition.
 function refuseAliasedOrMerged(map, key, what) {
-  if (YAML.isAlias(map.get(key, true)) || map.has('<<')) {
+  if (YAML.isAlias(map.get(key, true)) || hasMerge(map)) {
     throw new Error(`${what} is an alias or inherited through '<<'; edit the anchored definition instead`);
   }
 }
@@ -128,8 +166,8 @@ function refuseAliasedOrMerged(map, key, what) {
 function plainScalarSafe(value, inFlow) {
   try {
     if (/[\r\n]/.test(value)) return false;
-    if (YAML.parse(`k: ${value}`)?.k !== value) return false;
-    return !inFlow || YAML.parse(`[${value}]`)?.[0] === value;
+    if (YAML.parse(`k: ${value}`, YAML_OPTIONS)?.k !== value) return false;
+    return !inFlow || YAML.parse(`[${value}]`, YAML_OPTIONS)?.[0] === value;
   } catch {
     return false;
   }
@@ -143,11 +181,9 @@ function replaceScalar(content, doc, node, value, inFlow) {
     else if (node.type === 'QUOTE_SINGLE') text = `'${value.replace(/'/g, "''")}'`;
     else if (node.type === 'PLAIN') text = plainScalarSafe(value, inFlow) ? value : JSON.stringify(value);
   }
-  if (text === null) {
-    node.value = value;
-    return stringifyComposeDoc(doc, content);
-  }
-  return content.slice(0, node.range[0]) + text + content.slice(node.range[1]);
+  node.value = value;
+  if (text === null) return stringifyComposeDoc(doc, content);
+  return checkedOutput(doc, content.slice(0, node.range[0]) + text + content.slice(node.range[1]));
 }
 
 function updateImageInCompose(composeContent, serviceName, newTag) {
