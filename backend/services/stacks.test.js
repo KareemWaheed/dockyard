@@ -212,7 +212,8 @@ const containers = [
   const { stacks } = groupContainers([c('api', BETA, { labels }), c('web', BETA), c('db', BETA)], [row(1, BETA, { version_info_json: JSON.stringify(vi), auto: 1 })]);
   assert.deepStrictEqual(Object.fromEntries(stacks[0].containers.map((x) => [x.name, x.hasVersionInfo])), { api: true, db: false, web: true });
 
-  assert.strictEqual(labelsMatchDetectedRow(c('x', MULTI).labels, row(1, MULTI, { auto: 1 })), true);
+  assert.strictEqual(labelsMatchDetectedRow(c('x', MULTI, { project: 'app' }).labels, row(1, MULTI, { auto: 1, project: 'app' })), true);
+  assert.strictEqual(labelsMatchDetectedRow(c('x', MULTI).labels, row(1, MULTI, { auto: 1 })), false, 'project must match (none recorded)');
   assert.strictEqual(labelsMatchDetectedRow(c('x', MULTI).labels, row(1, MULTI, { auto: 1, project: 'other' })), false, 'another project');
   assert.strictEqual(labelsMatchDetectedRow(c('x', INFRA).labels, row(1, OLD_LE, { auto: 1 })), false);
   assert.strictEqual(labelsMatchDetectedRow(c('x', BETA).labels, row(1, BETA)), false, 'manual rows go by their ps');

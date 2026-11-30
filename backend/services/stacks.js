@@ -321,11 +321,11 @@ function groupContainers(containers, rows, { note = () => '', manual = new Map()
   };
 }
 
-// Whether a container's labels carry a detected row's file list and project. (A manual row's
-// members are what its `compose ps` lists; callers check that themselves.)
+// Whether a container's labels carry a detected row's file list and project (both must match).
+// (A manual row's members are what its `compose ps` lists; callers check that themselves.)
 function labelsMatchDetectedRow(labels, row) {
   if (!row?.auto || stackKeyFromLabels(labels) !== filesKey(row)) return false;
-  return !row.project || labels?.[LABELS.project] === row.project;
+  return (labels?.[LABELS.project] || '') === (row.project || '');
 }
 
 // Manual rows first, then by id: a path that a manual and a detected row share means the

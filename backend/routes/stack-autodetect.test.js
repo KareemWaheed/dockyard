@@ -35,7 +35,7 @@ const INSPECT = {
   bbb: inspectItem('bbb', 'beta-web', labels(BETA, 'web')),
   ccc: inspectItem('ccc', 'app', labels(MULTI, 'app')),
   ddd: inspectItem('ddd', 'portainer', {}),
-  eee: inspectItem('eee', 'nginx', labels(INFRA, 'nginx', { 'com.docker.compose.project': 'letsencrypt-docker-compose' })),
+  eee: inspectItem('eee', 'nginx', labels(INFRA, 'nginx', { 'com.docker.compose.project': 'letsencrypt-docker-compose', 'com.dockyard.version-info.path': '/srv/version.json' })),
 };
 // what `compose ps` returns per manual compose file
 const PS = { [BETA]: [['beta-api', 'api'], ['beta-web', 'web']], [LATER]: [] };
@@ -72,7 +72,7 @@ require.cache[require.resolve('../services/ssh')] = {
         if (!item) throw new Error('No such object');
         return JSON.stringify(item.Config.Labels);
       }
-      if (cmd.includes(' exec -T ')) return cmd.includes('build-info.json') ? '{"version":"9.9.9"}' : 'git.tags=v1.2.3\n';
+      if (cmd.includes(' exec -T ')) return /.json'$/.test(cmd) ? '{"version":"9.9.9"}' : 'git.tags=v1.2.3\n';
       return '';
     },
     readFile: async () => { throw new Error('no files in this test'); },
@@ -218,7 +218,7 @@ server.listen(0, async () => {
     assert.strictEqual(vApi.status, 200, JSON.stringify(vApi.body));
     assert.strictEqual(vApi.body.version, '9.9.9');
     assert.ok(calls.includes(`docker compose -f '${BETA}' ps --all --format json`), 'manual stack: membership from its ps');
-    assert.ok(calls.some((c) => c.endsWith("exec -T 'api' cat '/app/build-info.json'")), calls.join('\n'));
+    assert.ok(calls.includes(`docker compose -f '${BETA}' exec -T 'api' cat '/app/build-info.json'`), calls.join('\n'));
     const vWeb = await json('/containers/stage/beta-web/version-info', 'POST', { stackPath: BETA, serviceName: 'web' });
     assert.strictEqual(vWeb.body.version, '1.2.3');
     const vMismatch = await json('/containers/stage/beta-api/version-info', 'POST', { stackPath: BETA, serviceName: 'web' });
@@ -227,6 +227,16 @@ server.listen(0, async () => {
     assert.strictEqual(vOther.status, 404, "nor one of a container another stack's ps does not list");
     const vNone = await json('/containers/stage/app/version-info', 'POST', { stackPath: MULTI, serviceName: 'app' });
     assert.strictEqual(vNone.status, 404);
+    assert.match(vNone.body.error, /No version info configured/);
+    // not in the stack: refused before the stack setting is used either
+    const vOut = await json('/containers/stage/app/version-info', 'POST', { stackPath: BETA, serviceName: 'web' });
+    assert.strictEqual(vOut.status, 404);
+    assert.match(vOut.body.error, /app is not part of this stack/);
+    // a detected stack: every file and -p
+    calls.length = 0;
+    const vInfra = await json('/containers/stage/nginx/version-info', 'POST', { stackPath: INFRA, serviceName: 'nginx' });
+    assert.strictEqual(vInfra.status, 200, JSON.stringify(vInfra.body));
+    assert.ok(calls.includes(`docker compose -p 'letsencrypt-docker-compose' -f '${INFRA}' exec -T 'nginx' cat '/srv/version.json'`), calls.join('\n'));
 
     // ── Settings PUT ──
     const before = rows();

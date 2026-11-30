@@ -340,10 +340,14 @@ router.post('/:env/:containerName/version-info', async (req, res) => {
     try {
       labels = JSON.parse(await exec(conn, `docker inspect --format '{{json .Config.Labels}}' ${shellQuote(containerName)}`)) || {};
     } catch {}
-    // Only a container of this stack and service may say where its build info is: for a manual
-    // stack one its `compose ps` lists, for a detected stack one carrying its file list.
+    // Build info is only read for a container of this stack: for a manual stack one its
+    // `compose ps` lists, for a detected stack one carrying its file list and project. Checked
+    // before either the label or the stack setting is used.
+    if (!(await inStack(conn, dc, stack, containerName, labels))) {
+      return res.status(404).json({ error: `${containerName} is not part of this stack` });
+    }
+    // A label of another service of the stack is not used for this one.
     if (labels[LABELS.service] !== serviceName) labels = {};
-    else if (labels[LABELS.versionInfoPath] && !(await inStack(conn, dc, stack, containerName, labels))) labels = {};
     const vi = resolveVersionInfo(labels, serviceName, parseVersionInfoJson(stack));
     if (!vi) return res.status(404).json({ error: 'No version info configured for this service' });
     const raw = await exec(conn, `${dc} ${composeArgs(res.locals.stack)} exec -T ${shellQuote(serviceName)} cat ${shellQuote(vi.path)}`);
