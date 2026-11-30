@@ -519,6 +519,12 @@ function appendService(composeContent, serviceDef) {
   return insertService(composeContent, serviceDef.name, buildServiceObject(serviceDef));
 }
 
+// True when `map` has a key written as `text` (quoted or not), whatever type it parses as.
+function hasKeyText(map, text) {
+  return map.items.some((pair) => !isMergeKey(pair.key) && YAML.isScalar(pair.key)
+    && (pair.key.source ?? String(pair.key.value)) === text);
+}
+
 // Adds `serviceObject` under `services` as `name`; a name that exists (or that the
 // `services` map gets through a `<<` merge) is refused rather than replaced.
 function insertService(composeContent, name, serviceObject) {
@@ -528,8 +534,9 @@ function insertService(composeContent, name, serviceObject) {
   // `services:` with no value parses as a null Scalar: same as a missing key.
   if (services == null || (YAML.isScalar(services) && services.value == null)) doc.set('services', doc.createNode({ [name]: node }));
   else if (YAML.isMap(services)) {
-    // Also a service the `services` map gets through a `<<` merge.
-    if (services.has(name) || inheritsKey(doc, services, name)) throw new Error(`Service ${name} already exists in this stack`);
+    // Also a service the `services` map gets through a `<<` merge. Keys are compared by their
+    // text: under YAML 1.1 an unquoted `on:` or `1:` key parses as a boolean or a number.
+    if ([services, ...mergeSources(doc, services)].some((m) => hasKeyText(m, name))) throw new Error(`Service ${name} already exists in this stack`);
     services.set(name, node);
   }
   else throw new Error('services in the compose file is not a map');

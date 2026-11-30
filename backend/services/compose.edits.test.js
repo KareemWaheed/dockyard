@@ -43,6 +43,12 @@ assert.throws(() => appendService(existing, { name: 'a', image: 'y:2' }), /Servi
 assert.ok(read11(appendService(existing, { name: 'b', image: 'y:2' })).services.a.volumes, 'other services kept');
 const mergedServices = 'x-svcs: &s\n  a:\n    image: x:1\nservices:\n  <<: *s\n  b:\n    image: y:1\n';
 assert.throws(() => appendService(mergedServices, { name: 'a', image: 'z:1' }), /Service a already exists in this stack/, 'inherited through <<');
+// Keys are compared by their text: under YAML 1.1 an unquoted `on:` parses as true, `1:` as a number.
+for (const [key, name] of [['on', 'on'], ['yes', 'yes'], ['null', 'null'], ['1', '1'], ['"on"', 'on']]) {
+  assert.throws(() => appendService(`services:\n  ${key}:\n    image: x:1\n`, { name, image: 'y:1' }), /Service .* already exists in this stack/, `existing ${key}`);
+}
+assert.throws(() => appendService('x-base: &b\n  on: {image: a:1}\nservices:\n  <<: *b\n', { name: 'on', image: 'y:1' }), /already exists in this stack/, 'merged on');
+assert.ok(appendService('services:\n  on:\n    image: x:1\n', { name: 'off', image: 'y:1' }), 'another name is fine');
 assert.ok(read11(appendService(mergedServices, { name: 'c', image: 'z:1' })).services.c, 'a new name still works next to <<');
 
 // --- `- A` (no `=`) is the entry for A: an inline edit replaces it with A=v, not a duplicate.
