@@ -121,31 +121,42 @@ Every UI action sends an HTTP POST to the backend. The backend opens (or reuses)
 docker ps -a --no-trunc --format "{{.ID}}"
 
 # 2. Inspect them all in a single call: image, env vars, labels, state
-docker inspect "id1" "id2" ...
+docker inspect "id1" "id2" ... 2>/dev/null; true
 ```
+
+A container removed between the two commands (e.g. during a recreate) makes `docker inspect` exit 1, but it still prints the others, so the exit code is ignored and the rest is shown. Only output that does not parse lists everything again once; if that fails too the poll fails (503) instead of showing every container as standalone.
 
 The backend then groups the containers into stacks by the labels Docker Compose puts on every container it creates (`backend/services/stacks.js`):
 
 | Label | Used for |
 |---|---|
-| `com.docker.compose.project.config_files` | **The stack key.** One stack per compose file list (`a.yml,b.yml` for a multi-file stack); relative paths are resolved against the working dir |
-| `com.docker.compose.project.working_dir` | Resolving relative `config_files` |
-| `com.docker.compose.project` | Shown as the stack's project; not used for grouping, since two compose files can run under one project name (each container goes with the file(s) it was created from) |
+| `com.docker.compose.project.config_files` | **The stack key.** One stack per compose file list (`a.yml,b.yml` for a multi-file stack); relative paths are resolved against the working dir. Only absolute `.yml`/`.yaml` paths are accepted; anything else counts as no key |
+| `com.docker.compose.project.working_dir` | Resolving relative `config_files`; matching a manual row by project (below) |
+| `com.docker.compose.project` | Stored on the stack row and passed as `-p` (below). Not the key: two compose files can run under one project name, and each container goes with the file(s) it was created from |
 | `com.docker.compose.service` | The service name used by every action |
 
-- **Detected stacks become rows.** The first time a compose file list is seen, the poll inserts a `compose_stacks` row for it with `auto = 1` and a default name: the directory of the (first) file, e.g. `beta` for `/home/ec2-user/stacks/beta/docker-compose.yml` (`app/docker-compose.prod.yml` when two files in one directory would both be `app`). Action routes only accept a registered path, so this is what lets them act on a detected stack.
-- **Rows are overrides.** A row with the same path (registered by hand before, or a detected row edited in Settings) gives the stack its display name, version info, order (`position`) and `hidden` flag. Existing rows need no change. With two rows for one path, the oldest wins.
-- A **manual** row (`auto = 0`) whose path has no containers still shows, empty, so a stack can be registered before it is started. A **detected** row with no containers left is not shown (the project was removed); it comes back if its containers do.
+**Rows.** `compose_stacks` rows are either *manual* (`auto = 0`, registered in Settings; the path is one compose file, never split on commas) or *detected* (`auto = 1`, inserted by the poll; the path is the label's file list). A container goes to:
+
+1. the row with the same file list (normalised);
+2. else a manual row whose file is the **first** of the list: a stack started without `-f` gets `docker-compose.override.yml` added to its label;
+3. else, for a manual row that got no container from 1–2 (its containers carry another spelling of the path: a symlinked directory, a relative row path, or an old Compose that wrote no `config_files`), the poll resolves the row's project once per poll, and only while some container is unassigned:
+   ```bash
+   readlink -f -- "/dir/of/row" 2>/dev/null; echo; docker compose -f "/dir/of/row/docker-compose.yml" config --format json 2>/dev/null || true
+   ```
+   (`name` from the output, or Compose's default from the directory). The row then claims the left-over containers of that project whose `working_dir` is the row's directory or its real path (or that have no `working_dir` label). So `/home/ec2-user/letsencrypt-docker-compose/` does not take the containers of `stacks/infra`, though both run as project `letsencrypt-docker-compose`;
+4. else a new detected row is inserted for its file list, named after the directory of the (first) file (e.g. `beta`; `app/docker-compose.prod.yml` when two files in one directory would both be `app`). Containers claimed in 3 never create one;
+5. containers with no key and not claimed are **standalone**.
+
+- **Rows are overrides**: display name, version info, order (`position`) and `hidden`. Existing rows need no change. With two rows for one path, the oldest wins.
+- A manual row with no containers still shows, empty, so a stack can be registered before it is started. A detected row with no containers is not shown (it comes back if its containers do).
 - A **hidden** stack is left out together with its containers (they do not move to standalone).
-- Containers without `config_files` (not created by Compose) are listed as **standalone**.
-- Containers with `com.dockyard.managed=true` are managed; each container gets `stackPath` (the row's path), `stackName`, `serviceName` and `hasVersionInfo`.
-- If `docker inspect` fails the poll fails (503) instead of showing every container as standalone.
+- Each stack in the response carries `id` (its row), `index` (position among the server's rows in id order) and `project`. Containers get `stackPath` (the row's path), `stackName`, `serviceName`, `hasVersionInfo`.
 
-Each stack in the response carries `id` (its row) and `index` (its position among the server's rows in id order, which is what `POST /api/services/:env/:stackIdx` addresses). The dashboard sends `index`, not the stack's place on screen, since hidden rows and `position` make the two differ. `resolveStackRef(db, serverId, ref)` in `services/stacks.js` finds a row by `id:<n>`, an absolute path, or an index, for routes that want to address a stack by id or path.
+**Project (`-p`).** The poll stores each row's compose project: the label of its containers, or the project resolved in 3. Every compose command for a row with a known project passes it: `docker compose -p "letsencrypt-docker-compose" -f "/home/ec2-user/stacks/infra/docker-compose.yml" restart nginx`. Without it, a stack started with `-p` (and no `name:` / `COMPOSE_PROJECT_NAME`) resolves to another project, and `up` could create a second set of containers. A row whose project is not known yet (a manual stack never started) runs without `-p`, as before.
 
-**Multi-file stacks** (`config_files` lists several files) run every command with all of them, in order (`docker compose -f a.yml -f b.yml restart web`), because a command with only some of the files would recreate containers without the others' settings. Restart, Up, Force Recreate, Pull & Recreate, Stop, logs and build info work; the file edits (Update Tag, Update Env, Managed toggle, Add Service) are refused ("This stack uses several compose files (...); Dockyard only edits single-file stacks. Edit it by hand.").
+**Multi-file stacks** (a detected row whose label lists several files) run every command with all of them, in order (`-f a.yml -f b.yml`), because a command with only some of the files would recreate containers without the others' settings. Restart, Up, Force Recreate, Pull & Recreate, Stop, logs and build info work; the file edits (Update Tag, Update Env, Managed toggle, Add Service) are refused ("This stack uses several compose files (...); Dockyard only edits single-file stacks. Edit it by hand."). A manual row matched through rule 2 (override file) keeps running with its one `-f` file, as before: Compose does not load `docker-compose.override.yml` when `-f` is given.
 
-> **Project name:** commands use `-f` only, as before, so Compose resolves the project name from the file (`name:`), `.env` (`COMPOSE_PROJECT_NAME`) or the directory. A stack that was started with `-p <name>` and has none of those resolves to a different project: Restart and Stop find no container, and the `up`-type actions (Up, Force Recreate, Pull & Recreate, Update Tag, Update Env, Managed toggle) can create a second set of containers or fail on a fixed `container_name`. The poll returns each stack's real `project` (from the label); compare it with the directory name before acting on such a stack.
+**Addressing a stack.** Action routes take the row's exact `stackPath` (a registered or detected path). Add Service takes `POST /api/services/:env/id:<row id>` (the dashboard sends the id); an absolute path or a plain index into the rows in id order still works (`resolveStackRef` in `services/stacks.js`).
 
 ---
 
@@ -155,11 +166,11 @@ Fetched on demand when the drawer's Build info tab opens:
 
 ```bash
 docker inspect --format '{{json .Config.Labels}}' "container-name"
-docker compose -f "/path/to/docker-compose.yml" exec -T "service" cat "/app/git.properties"
+docker compose [-p project] -f "/path/to/docker-compose.yml" exec -T "service" cat "/app/git.properties"
 ```
 
 Where the file is comes from, in order:
-1. the container's labels `com.dockyard.version-info.path` and `com.dockyard.version-info.format` (`json` or `properties`; without a format, a path ending in `.json` is json). A format other than those two is ignored. Labels are read from the container on the server, never from the request, and only when the container's service label is the requested service;
+1. the container's labels `com.dockyard.version-info.path` and `com.dockyard.version-info.format` (`json` or `properties`; without a format, a path ending in `.json` is json). The path must be absolute and named `git.properties`, `build-info.json` or `version.json`; any other path or format is ignored. Labels are read from the container on the server, never from the request, and only used when the container's service label is the requested service and the container belongs to the requested stack;
 2. the stack row's `version_info_json` (`{ "service": { "path", "format" } }`, edited in Settings).
 
 The poll sets `hasVersionInfo` with the same rule, from the labels it already has.
@@ -417,7 +428,7 @@ Authentication options (tried in order):
 | Table | Purpose |
 |---|---|
 | `servers` | One row per environment — host, SSH credentials, docker compose command |
-| `compose_stacks` | Compose stacks per server: registered by hand, or inserted by the poll for a detected compose file (`auto`). Holds the display name, `version_info_json`, `hidden` and `position`. Settings saves update rows in place by id (by path when the payload has no id), so ids stay stable; rows left out of a save are deleted |
+| `compose_stacks` | Compose stacks per server: registered by hand (`auto = 0`, one compose file), or inserted by the poll for a detected compose file list (`auto = 1`). Holds the display name, `version_info_json`, `hidden`, `position` and the compose `project`. A Settings save matches entries to rows by id first, then entries without an id by normalised path, and updates them in place, so ids stay stable. It deletes only rows the form knew about: a manual row in `knownIds` left out of the save, or a row in `deletedIds`; a stack detected after the form was opened is never deleted. Two entries for one compose file are refused. In Settings, removing a detected stack deletes it only if the last dashboard poll shows no containers for it; otherwise it is hidden, since it would be detected again |
 | `deploy_history` | Append-only log of every action (tag changes, restarts, etc.) |
 | `notifications` | Webhook / email targets, optional per-environment filtering |
 | `app_config` | GitLab token, AWS SG config, build project definitions |
