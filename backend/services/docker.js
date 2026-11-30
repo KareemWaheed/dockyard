@@ -19,27 +19,6 @@ function parseComposePs(output) {
   }));
 }
 
-function parseInspect(output) {
-  const data = JSON.parse(output);
-  const item = Array.isArray(data) ? data[0] : data;
-  const labels = item.Config?.Labels || {};
-  const envArr = item.Config?.Env || [];
-
-  const env = {};
-  for (const e of envArr) {
-    const idx = e.indexOf('=');
-    if (idx > -1) env[e.slice(0, idx)] = e.slice(idx + 1);
-  }
-
-  return {
-    image: item.Config?.Image || '',
-    managed: labels['com.namaa.dashboard.managed'] === 'true',
-    env,
-    status: (item.State?.Status || '').toLowerCase().includes('running') ? 'running' : 'stopped',
-    labels,
-  };
-}
-
 function parseBatchInspect(output) {
   const items = JSON.parse(output);
   const map = {};
@@ -109,4 +88,4 @@ function parseVersionInfo(content, format) {
   };
 }
 
-module.exports = { parseComposePs, parseInspect, parseBatchInspect, parseVersionInfo };
+module.exports = { parseComposePs, parseBatchInspect, parseVersionInfo };

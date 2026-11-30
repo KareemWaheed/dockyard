@@ -1,4 +1,5 @@
-const { parseComposePs, parseInspect } = require('./docker');
+const assert = require('assert');
+const { parseComposePs } = require('./docker');
 
 // Test parseComposePs
 const psOutput = JSON.stringify({ Name: 'frontend', State: 'running', Image: 'my-frontend:test-r15-s1' })
@@ -6,24 +7,9 @@ const psOutput = JSON.stringify({ Name: 'frontend', State: 'running', Image: 'my
   + JSON.stringify({ Name: 'backend', State: 'exited', Image: 'my-backend:test-r15-s1' });
 
 const containers = parseComposePs(psOutput);
-console.assert(containers.length === 2, 'should parse 2 containers');
-console.assert(containers[0].name === 'frontend', 'first container name');
-console.assert(containers[0].status === 'running', 'first container status');
-console.assert(containers[1].status === 'stopped', 'exited maps to stopped');
-
-// Test parseInspect
-const inspectOutput = JSON.stringify([{
-  Config: {
-    Image: 'my-frontend:test-r15-s1',
-    Labels: { 'com.dockyard.managed': 'true' },
-    Env: ['API_URL=http://192.0.2.1:4001/app-api', 'TZ=UTC']
-  },
-  State: { Status: 'running' }
-}]);
-
-const info = parseInspect(inspectOutput);
-console.assert(info.managed === true, 'managed label should be true');
-console.assert(info.env.API_URL === 'http://192.0.2.1:4001/app-api', 'env should parse');
-console.assert(info.image === 'my-frontend:test-r15-s1', 'image should parse');
+assert.ok(containers.length === 2, 'should parse 2 containers');
+assert.ok(containers[0].name === 'frontend', 'first container name');
+assert.ok(containers[0].status === 'running', 'first container status');
+assert.ok(containers[1].status === 'stopped', 'exited maps to stopped');
 
 console.log('docker parser tests passed');
