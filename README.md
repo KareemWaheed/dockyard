@@ -179,7 +179,7 @@ nginx ── Express backend (Node.js, SQLite)
               └── .env (optional)
 ```
 
-- **Backend:** reads and writes files on remote servers over SSH. No files are edited with `sed` or `awk`: the backend reads the whole file, parses it in Node.js (YAML with `js-yaml`, `.env` line by line), changes it in memory, and writes the whole file back with `cat > <path>`, the content sent on stdin (no shell escaping, and never on a command line where `ps` would show it). It also runs builds, clones and Flyway migrations locally and streams their output over WebSockets.
+- **Backend:** reads and writes files on remote servers over SSH. No files are edited with `sed` or `awk`: the backend reads the whole file, parses it in Node.js (YAML with `js-yaml`, `.env` line by line), changes it in memory, and writes the whole file back in stages: the content is sent on stdin (no shell escaping, and never on a command line where `ps` would show it) into a private temp file, its size is checked against what was sent, the current file is saved, and the new content is copied into the file in place (owner, mode and links kept); if that copy fails part-way, the saved content is put back. See "Writing a file" in [INTERNALS.md](INTERNALS.md) for the exact command. It also runs builds, clones and Flyway migrations locally and streams their output over WebSockets.
 - **Frontend:** a React 19 single-page app built with Tailwind CSS v4, shadcn/ui and TanStack Query. It's installable as a PWA; the app itself is cached on the device, and live data is always fetched fresh.
 - **Database:** SQLite stores servers (secrets encrypted), stack paths, deploy and build history, notification targets and app config.
 
