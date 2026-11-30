@@ -98,6 +98,17 @@ assert.strictEqual(sameEnvText(rawEnvValue('X_P=a$B\n', 'X_P'), 'a$B', envFileVa
 assert.strictEqual(sameEnvText(rawEnvValue("X_P='a$B'\n", 'X_P'), 'a$B', envFileValue('X_P', 'a$B')), true);
 assert.strictEqual(sameEnvText(rawEnvValue('X_P="a$B"\n', 'X_P'), 'a$B', envFileValue('X_P', 'a$B')), false, 'double quotes substitute too');
 
+// --- Every assignment form Compose's .env reader accepts counts as "already set".
+assert.strictEqual(rawEnvValue('export X_P=1\n', 'X_P'), '1');
+assert.strictEqual(rawEnvValue('X_P: 1\n', 'X_P'), '1');
+assert.strictEqual(rawEnvValue('X_P = 1\n', 'X_P'), '1');
+assert.strictEqual(rawEnvValue('X_PX=1\nX_P_2=1\n', 'X_P'), null, 'other names do not match');
+for (const line of ['BETA_BACKEND_DB_PASSWORD: other', 'export BETA_BACKEND_DB_PASSWORD=other', "BETA_BACKEND_DB_PASSWORD: 'p$ss #1'"]) {
+  assert.throws(() => plan(stack, `${line}\n`, stage), /BETA_BACKEND_DB_PASSWORD is already set in \.env; nothing was written/, line);
+}
+assert.throws(() => plan(stack, 'TAG_BETA_BACKEND: stage-11\n', stage), /TAG_BETA_BACKEND is already set in \.env to a different value/);
+assert.strictEqual(plan(stack, 'TAG_BETA_BACKEND: stage-12\n', { ...stage, environment: [] }).env, null, 'NAME: value with the same tag is reused');
+
 // --- A variable the stack already reads is never reused or added, whatever .env holds.
 const usesMyApp = 'services:\n  my-app:\n    image: reg/app:${TAG_MY_APP}\n';
 assert.throws(() => plan(usesMyApp, 'TAG_MY_APP=1\n', { name: 'my_app', image: 'reg/app', tag: '1' }), /same \.env variable names as service my-app/);
@@ -140,6 +151,11 @@ for (const ef of ['app.env', './config/.env', '/srv/other/.env', '[{path: secret
   assert.ok(plan(withEnvFile(ef), null, { name: 'new', image: 'r', tag: '1' }, { composeDir: '/srv/app' }), `${ef} is not the stack .env`);
 }
 assert.strictEqual(plan(withEnvFile('.env'), 'TAG_NEW=1\n', { name: 'new', image: 'r', tag: '1' }, { composeDir: '/srv/app' }).env, null, 'a reused variable adds nothing, so it is allowed');
+// An env_file path built from variables may resolve to the stack .env: counted as loading it.
+for (const ef of ['${ENV_DIR}/.env', '$ENV_FILE', '[{path: "${CONF:-.}/app.env"}]']) {
+  assert.throws(() => plan(withEnvFile(ef), null, { name: 'new', image: 'r', tag: '1' }, { composeDir: '/srv/app' }), /service legacy loads \.env through env_file/, ef);
+}
+assert.ok(plan(withEnvFile('app$$.env'), null, { name: 'new', image: 'r', tag: '1' }, { composeDir: '/srv/app' }), '$$ is a literal $');
 
 // --- Other compose files in the same directory read the same .env.
 const sibling = { path: '/srv/app/docker-compose.admin.yml', content: 'services:\n  admin:\n    image: r:${TAG_NEW}\n    env_file: .env\n' };
@@ -212,6 +228,9 @@ bad({ ...base, name: '1app', environment: [{ key: 'K', value: 'x', secret: true 
 assert.strictEqual(validateAddService({ ...base, name: '1app', environment: [{ key: 'K', value: 'x' }] }), null, 'inline values are fine for such a name');
 const tr = (traefik) => ({ ...base, traefik: { hosts: 'a.example.com', port: 80, ...traefik } });
 bad(tr({ hosts: '' }), /at least one host/);
+bad(tr({ hosts: [123] }), /hosts must be a comma-separated string or a list of strings/);
+bad(tr({ hosts: ['a.example.com', null] }), /list of strings/);
+bad(tr({ hosts: { a: 1 } }), /list of strings/);
 bad(tr({ hosts: 'a.example.com, bad_host' }), /invalid host bad_host/);
 bad(tr({ hosts: 'a.example.com`) || Host(`evil' }), /invalid host/);
 bad(tr({ hosts: '-a.example.com' }), /invalid host/);

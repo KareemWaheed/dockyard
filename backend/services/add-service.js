@@ -1,6 +1,6 @@
 const {
   insertService, parseComposeDoc, composeToJS, labelsToObject,
-  escapeComposeDollars, envFileValue, updateEnvVar, envAssignmentRe, varRefNames,
+  escapeComposeDollars, envFileValue, updateEnvVar, varRefNames,
 } = require('./compose');
 const path = require('path').posix;
 const { isValidName } = require('./shell');
@@ -88,6 +88,10 @@ function validateAddService(def) {
 
   if (traefik != null) {
     if (typeof traefik !== 'object') return 'traefik must be an object';
+    const rawHosts = traefik.hosts;
+    if (!(typeof rawHosts === 'string' || (Array.isArray(rawHosts) && rawHosts.every((h) => typeof h === 'string')))) {
+      return 'Traefik: hosts must be a comma-separated string or a list of strings';
+    }
     if (name.includes('.')) return 'A Traefik-routed service name cannot contain a dot (it is used as the router name)';
     const hosts = splitHosts(traefik.hosts);
     if (!hosts.length) return 'Traefik: at least one host is required';
@@ -197,7 +201,8 @@ function envFileUsers(files, composeDir) {
       const ef = svc && svc.env_file;
       const list = Array.isArray(ef) ? ef : ef == null ? [] : [ef];
       const paths = list.map((e) => (e && typeof e === 'object' ? e.path : e)).filter((e) => typeof e === 'string');
-      if (paths.some((p) => path.resolve(composeDir, p) === stackEnv)) users.push(who(file, svcName, i === 0));
+      // A path built from variables (`${ENV_DIR}/.env`) may well be the stack's .env: counted as one.
+      if (paths.some((p) => varRefNames(p).length || path.resolve(composeDir, p) === stackEnv)) users.push(who(file, svcName, i === 0));
     }
   });
   return users;
@@ -221,11 +226,13 @@ function refuseVarPartClash(files, name) {
 }
 
 // The text after `NAME=` on the last line that sets it (what Compose uses), or null.
+// Lines Compose's .env reader takes as setting `varName`: `NAME=v`, `export NAME=v`,
+// `NAME = v`, and the YAML-like `NAME: v`. Variable names here are [A-Z0-9_] only.
 function rawEnvValue(envContent, varName) {
-  const matches = [...envContent.matchAll(envAssignmentRe(varName))];
+  const re = new RegExp(`^[ \t]*(?:export[ \t]+)?${varName}[ \t]*(?:=|:(?=[ \t]|$))[ \t]*(.*)$`, 'gm');
+  const matches = [...envContent.matchAll(re)];
   if (!matches.length) return null;
-  const last = matches[matches.length - 1];
-  return last[0].slice(last[1].length).trimEnd();
+  return matches[matches.length - 1][1].trimEnd();
 }
 
 // Reuse only text that Compose reads exactly as `value`: what we would write, or the value
