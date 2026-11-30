@@ -145,7 +145,7 @@ Each stack in the response carries `id` (its row) and `index` (its position amon
 
 **Multi-file stacks** (`config_files` lists several files) run every command with all of them, in order (`docker compose -f a.yml -f b.yml restart web`), because a command with only some of the files would recreate containers without the others' settings. Restart, Up, Force Recreate, Pull & Recreate, Stop, logs and build info work; the file edits (Update Tag, Update Env, Managed toggle, Add Service) are refused ("This stack uses several compose files (...); Dockyard only edits single-file stacks. Edit it by hand.").
 
-Commands use `-f` only: the project name is resolved by Compose from the file (`name:`), `.env` (`COMPOSE_PROJECT_NAME`) or the directory, as before. A stack started with `-p <name>` and none of those would not be matched by the actions.
+> **Project name:** commands use `-f` only, as before, so Compose resolves the project name from the file (`name:`), `.env` (`COMPOSE_PROJECT_NAME`) or the directory. A stack that was started with `-p <name>` and has none of those resolves to a different project: Restart and Stop find no container, and the `up`-type actions (Up, Force Recreate, Pull & Recreate, Update Tag, Update Env, Managed toggle) can create a second set of containers or fail on a fixed `container_name`. The poll returns each stack's real `project` (from the label); compare it with the directory name before acting on such a stack.
 
 ---
 
