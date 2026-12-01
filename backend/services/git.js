@@ -159,10 +159,11 @@ function getCommitSubjectsExcludingAsync(projectKey, head, excludes, max = 500) 
 }
 
 // Whether the commit exists in the clone: true / false, or null when it can't
-// be told (bad hash, no clone, not a repo, git missing, timed out). Only git
-// saying the object itself is invalid counts as "gone".
+// be told (no clone, not a repo, git missing, timed out). Only git saying the
+// object is invalid (messages forced to English), or a malformed hash, counts
+// as "gone".
 function commitExistsAsync(projectKey, hash) {
-  if (!HASH_RE.test(hash)) return Promise.resolve(null);
+  if (!HASH_RE.test(hash)) return Promise.resolve(false); // junk can never be read: treat as gone
   return new Promise((resolve) => {
     let cwd;
     try {
@@ -171,7 +172,7 @@ function commitExistsAsync(projectKey, hash) {
       return resolve(null);
     }
     if (!fs.existsSync(cwd)) return resolve(null);
-    execFile('git', ['cat-file', '-e', `${hash}^{commit}`], { cwd, env: GIT_ENV, timeout: 10_000 }, (err, _stdout, stderr) => {
+    execFile('git', ['cat-file', '-e', `${hash}^{commit}`], { cwd, env: { ...GIT_ENV, LC_ALL: 'C', LANGUAGE: 'C' }, timeout: 10_000 }, (err, _stdout, stderr) => {
       if (!err) return resolve(true);
       resolve(/not a valid object name|bad object|could not get object info/i.test(String(stderr)) ? false : null);
     });

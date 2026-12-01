@@ -189,6 +189,14 @@ const sent = () =>
     assert.strictEqual(lastState("stage", "api"), c2);
   });
 
+  await test("commitExistsAsync: present, gone, malformed, and can't-tell", async () => {
+    const { commitExistsAsync } = require("./git");
+    assert.strictEqual(await commitExistsAsync(PROJECT, c1), true);
+    assert.strictEqual(await commitExistsAsync(PROJECT, "f".repeat(40)), false);
+    assert.strictEqual(await commitExistsAsync(PROJECT, "not-a-hash"), false);
+    assert.strictEqual(await commitExistsAsync(`${PROJECT}_noclone`, c1), null);
+  });
+
   await test("a recorded commit that no longer exists (force-push) doesn't block recording", async () => {
     db.prepare("INSERT INTO jira_deploy_state (env, container, project, commit_hash, updated_at) VALUES ('gone', 'api', ?, ?, datetime('now'))").run(PROJECT, "f".repeat(40));
     calls = [];
