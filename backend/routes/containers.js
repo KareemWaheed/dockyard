@@ -101,9 +101,20 @@ function substituteVars(str, lookup, depth = 0) {
 function resolveImageRef(imageLine, envContent, newTag) {
   if (!imageLine || imageLine.includes('@')) return null;
   const tagVar = extractTagVarName(imageLine);
-  const ref = substituteVars(imageLine, (name) =>
-    newTag && name === tagVar ? newTag : readEnvVar(envContent, name)
-  );
+  // .env values may reference other variables (TAG=${VERSION:-1.2}); expand
+  // them too, refusing cycles.
+  const expanding = new Set();
+  const lookup = (name) => {
+    if (newTag && name === tagVar) return newTag;
+    const raw = readEnvVar(envContent, name);
+    if (raw == null || !raw.includes('$')) return raw;
+    if (expanding.has(name)) return null;
+    expanding.add(name);
+    const value = substituteVars(raw, lookup);
+    expanding.delete(name);
+    return value;
+  };
+  const ref = substituteVars(imageLine, lookup);
   if (!ref || ref.includes('@')) return null;
   const colon = ref.lastIndexOf(':');
   const hasTag = colon > ref.lastIndexOf('/');
@@ -258,11 +269,13 @@ router.post('/:env/:containerName/pull-recreate', async (req, res) => {
   const startTime = Date.now();
   const noteSnapshot = getNote(env, containerName);
   let imageRef = null; // what's being pulled, for the Jira report
+  let deployed = false;
   try {
     const conn = await connect(env, serverCfg);
     imageRef = await imageRefBeforePull(conn, stackPath, serviceName);
     await exec(conn, `${dc} ${composeArgs(res.locals.stack)} pull ${shellQuote(serviceName)}`);
     await exec(conn, `${dc} ${composeArgs(res.locals.stack)} up -d --force-recreate ${shellQuote(serviceName)}`);
+    deployed = true;
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'pull-recreate', success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'pull-recreate', durationMs: Date.now() - startTime, success: true }).catch(() => {});
     res.json({ ok: true });
@@ -271,7 +284,8 @@ router.post('/:env/:containerName/pull-recreate', async (req, res) => {
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'pull-recreate', success: false, errorMessage: err.message, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'pull-recreate', success: false, error: err.message }).catch(() => {});
     res.status(500).json({ error: err.message });
-    reportDeployToJira({ env, container: containerName, imageRef, oldTag: null, success: false });
+    // Deployed if `up` went through (a later step failed); unknown if it timed out.
+    reportDeployToJira({ env, container: containerName, imageRef, oldTag: null, success: deployed, unknown: !deployed && !!err.timedOut });
   }
 });
 
@@ -376,7 +390,7 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
     notifyDeploy({ env, container: containerName, action: 'update-tag', success: false, error: err.message }).catch(() => {});
     res.status(500).json({ error: err.message });
     // A failure after the deploy went through (e.g. saving the note) still deployed it.
-    reportDeployToJira({ env, container: containerName, imageRef: deployedRef, oldTag, success: deployed });
+    reportDeployToJira({ env, container: containerName, imageRef: deployedRef, oldTag, success: deployed, unknown: !deployed && !!err.outcomeUnknown });
   }
 });
 

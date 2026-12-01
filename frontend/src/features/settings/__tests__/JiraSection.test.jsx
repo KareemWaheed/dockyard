@@ -84,6 +84,9 @@ describe('Jira environment types', () => {
     const back = setEnvType(setEnvType(base, 'prod', ''), 'prod', 'production');
     expect(JSON.stringify(back)).toBe(JSON.stringify(base));
     expect(setEnvType(base, 'stage', '')).toEqual({ prod: 'production' });
+    const proto = setEnvType({}, '__proto__', 'testing');
+    expect(Object.keys(proto)).toEqual(['__proto__']);
+    expect(Object.getPrototypeOf(proto)).toBe(Object.prototype);
   });
 
   it('saves an override per environment and Auto clears it', async () => {

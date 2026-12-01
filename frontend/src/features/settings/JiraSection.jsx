@@ -26,10 +26,10 @@ export const ENV_TYPES = ['production', 'staging', 'testing', 'development', 'un
 // Sets or clears (type '') one override; keys stay sorted like the server's, so
 // changing a type and changing it back doesn't leave the form "unsaved".
 export function setEnvType(envTypes, env, type) {
-  const next = { ...envTypes };
-  if (type) next[env] = type;
-  else delete next[env];
-  return Object.fromEntries(Object.entries(next).sort(([x], [y]) => x.localeCompare(y)));
+  // Built from entries (not obj[env] = ...), so an env named "__proto__" is a plain key.
+  const entries = Object.entries(envTypes).filter(([k]) => k !== env);
+  if (type) entries.push([env, type]);
+  return Object.fromEntries(entries.sort(([x], [y]) => x.localeCompare(y)));
 }
 
 function isDockyardUrl(url) {
@@ -90,7 +90,7 @@ export default function JiraSection() {
     <>
       <SectionHeader
         title="Jira"
-        description="Report builds and deployments to Jira Cloud so they appear in each ticket's Development panel. A build is linked to every ticket key in its branch name and in the commits since the last build it descends from; a deployment, to every ticket since the commit last deployed to that environment."
+        description="Report builds and deployments to Jira Cloud so they appear in each ticket's Development panel. A build is linked to every ticket key in its branch name and in the commits since the last build it descends from; a deployment, to every ticket since the commit last deployed to that container in that environment."
       />
       {q.isError ? <LoadError what="Jira settings" error={q.error} /> : !draft ? <LoadingList /> : (
         <div className="space-y-4">

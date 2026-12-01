@@ -538,7 +538,9 @@ function findBuildForImage(imageRef) {
 // Keys a deployment covers: the build's own keys plus every commit in the
 // deployed commit that wasn't in the commit last deployed to the same
 // env/container. So deploying build #12 to prod after #9 also covers #10–#11.
-// Async: git runs off the event loop.
+// Async: git runs off the event loop. Resolves to { keys, complete }:
+// complete is false when the range couldn't be read (the build's own keys are
+// still returned), so the caller doesn't record the commit and lose the range.
 async function deploymentIssueKeys(build, env, container) {
   const commits = parseJson(build.commits_json, []);
   const head = commits[0]?.hash;
@@ -547,12 +549,13 @@ async function deploymentIssueKeys(build, env, container) {
   const last = db
     .prepare("SELECT project, commit_hash FROM jira_deploy_state WHERE env = ? AND container = ?")
     .get(env, container);
+  let complete = true;
   if (head && last?.commit_hash && last.project === build.project && last.commit_hash !== head) {
-    texts.push(
-      ...((await getCommitSubjectsExcludingAsync(build.project, head, [last.commit_hash], MAX_RANGE_COMMITS)) || [])
-    );
+    const range = await getCommitSubjectsExcludingAsync(build.project, head, [last.commit_hash], MAX_RANGE_COMMITS);
+    if (range) texts.push(...range);
+    else complete = false;
   }
-  return extractIssueKeys(texts, getPublicConfig().projectKeys).slice(0, MAX_KEYS);
+  return { keys: extractIssueKeys(texts, getPublicConfig().projectKeys).slice(0, MAX_KEYS), complete };
 }
 
 function recordDeployedCommit(env, container, build) {
@@ -629,10 +632,14 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
   const envTypes = getPublicConfig().envTypes;
   const label = `Deploy of ${build.project} #${build.build_number} to ${env}/${container} (${state})`;
   return enqueue(queueKey, async () => {
+    let complete = false;
     try {
-      const keys = await deploymentIssueKeys(build, env, container);
+      const computed = await deploymentIssueKeys(build, env, container);
+      const keys = computed.keys;
+      complete = computed.complete;
+      if (!complete) console.warn(`[JIRA] ${label}: commit range unreadable, kept for the next deploy`);
       if (!keys.length) {
-        if (success) recordDeployedCommit(env, container, build);
+        if (success && complete) recordDeployedCommit(env, container, build);
         return null;
       }
       const payload = deploymentPayload({
@@ -641,13 +648,13 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
       });
       const result = await submit(creds, "deployments", [payload]);
       logResult(label, result);
-      if (success) recordDeployedCommit(env, container, build);
+      if (success && complete) recordDeployedCommit(env, container, build);
       return result;
     } catch (err) {
       console.error(`[JIRA] ${label} not reported: ${err.message}`);
       // The Deployments API refused the payload itself (not the token/site lookup).
       const permanent = err.fromApi && (err.status === 400 || err.status === 422);
-      if (success && permanent) recordDeployedCommit(env, container, build);
+      if (success && complete && permanent) recordDeployedCommit(env, container, build);
       return null;
     }
   });
@@ -655,8 +662,10 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
 
 // A compose deploy (update-tag / pull-recreate) of `imageRef` to env/container.
 // Only a successful deploy moves the recorded commit: after a failed one the
-// old version may still be running. Never throws.
-function reportComposeDeploy({ env, container, imageRef, oldTag, success }) {
+// old version may still be running. `unknown` (e.g. the command timed out and
+// may still be running) is reported as "unknown" and moves nothing.
+// Never throws.
+function reportComposeDeploy({ env, container, imageRef, oldTag, success, unknown = false }) {
   try {
     const build = findBuildForImage(imageRef);
     if (!build) return Promise.resolve(null); // not built by Dockyard
@@ -668,11 +677,11 @@ function reportComposeDeploy({ env, container, imageRef, oldTag, success }) {
       container,
       tag: imageTag(imageRef),
       oldTag,
-      state: success ? "successful" : "failed",
+      state: success ? "successful" : unknown ? "unknown" : "failed",
       url: creds
         ? `${creds.dockyardUrl}/env/${encodeURIComponent(env)}/${encodeURIComponent(container)}`
         : "",
-      success,
+      success: success && !unknown,
     });
   } catch (err) {
     console.error(`[JIRA] Could not report deploy to ${env}/${container}: ${err.message}`);

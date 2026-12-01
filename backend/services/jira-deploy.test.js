@@ -182,6 +182,28 @@ const sent = () =>
     assert.strictEqual(lastState("stage", "api"), c2);
   });
 
+  await test("an unknown outcome (timeout) is reported as unknown and doesn't move the recorded commit", async () => {
+    calls = [];
+    await jira.reportComposeDeploy({ env: "stage", container: "api", imageRef: `${REG}:1.2`, oldTag: "1.1", success: false, unknown: true });
+    assert.strictEqual(sent()[0].state, "unknown");
+    assert.strictEqual(lastState("stage", "api"), c2);
+  });
+
+  await test("an unreadable commit range still reports the build's keys but keeps the range", async () => {
+    // The recorded commit isn't in the repo, so `git log` fails.
+    db.prepare("INSERT INTO jira_deploy_state (env, container, project, commit_hash, updated_at) VALUES ('gone', 'api', ?, ?, datetime('now'))").run(PROJECT, "f".repeat(40));
+    calls = [];
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      await jira.reportComposeDeploy({ env: "gone", container: "api", imageRef: `${REG}:1.2`, oldTag: null, success: true });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.deepStrictEqual(sent()[0].issueKeys, ["SI-3"]);
+    assert.strictEqual(lastState("gone", "api"), "f".repeat(40), "not moved past an unread range");
+  });
+
   await test("a Jira outage doesn't lose the range: the next deploy covers it again", async () => {
     await jira.reportComposeDeploy({ env: "uat", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
     assert.strictEqual(lastState("uat", "api"), c1);

@@ -13,7 +13,7 @@ process.env.CONFIG_PATH = path.join(tmp, 'missing.json');
 process.env.NOTES_PATH = path.join(tmp, 'notes.json');
 
 const files = {};
-const fail = { cmd: null };
+const fail = { cmd: null, timedOut: false };
 require.cache[require.resolve('../services/ssh')] = {
   exports: {
     connect: async () => ({}),
@@ -23,7 +23,7 @@ require.cache[require.resolve('../services/ssh')] = {
         if (probe[1] in files) return files[probe[1]];
         throw Object.assign(new Error('Command failed (exit 3): '), { exitCode: 3 });
       }
-      if (fail.cmd && cmd.includes(fail.cmd)) throw new Error(`Command failed (exit 1): ${fail.cmd}`);
+      if (fail.cmd && cmd.includes(fail.cmd)) throw Object.assign(new Error(`Command failed (exit 1): ${fail.cmd}`), fail.timedOut ? { timedOut: true } : {});
       return '';
     },
     readFile: async (_c, p) => {
@@ -120,7 +120,7 @@ server.listen(0, async () => {
     r = await post('pull-recreate', base);
     assert.strictEqual(r.status, 500);
     await settle();
-    assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: false });
+    assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: false, unknown: false });
     fail.cmd = null;
 
     // image refs resolved from .env and compose defaults
@@ -131,6 +131,8 @@ server.listen(0, async () => {
       ['reg/api:${TAG:-x${SUF}}', 'SUF=9\n', 'reg/api:x9'],
       ['reg:5000/api', '', 'reg:5000/api:latest'],
       ['${REG:-reg:5000}/api:2.0', '', 'reg:5000/api:2.0'],
+      ['reg/api:${TAG}', 'VERSION=3.4\nTAG=${VERSION:-1.0}\n', 'reg/api:3.4'],
+      ['reg/api:${A}', 'A=${B}\nB=${A}\n', null], // a cycle resolves to nothing
     ];
     for (const [image, env, want] of cases) {
       files['/srv/app/docker-compose.yml'] = compose(image);
@@ -138,6 +140,7 @@ server.listen(0, async () => {
       r = await post('pull-recreate', base);
       assert.strictEqual(r.status, 200, `${image}: ${await r.text()}`);
       await settle();
+      if (want === null) { assert.strictEqual(reports.length, 0, image); continue; }
       assert.strictEqual(reports.pop()?.imageRef, want, image);
     }
 
@@ -150,6 +153,22 @@ server.listen(0, async () => {
       await settle();
       assert.strictEqual(reports.length, 0, image);
     }
+
+    // a timed-out deploy is reported as unknown, not failed
+    files['/srv/app/docker-compose.yml'] = compose('reg:5000/api:${TAG:-latest}');
+    files['/srv/app/.env'] = 'TAG=mutable\n';
+    fail.cmd = 'up -d'; fail.timedOut = true;
+    r = await post('pull-recreate', base);
+    assert.strictEqual(r.status, 500);
+    await settle();
+    assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: false, unknown: true });
+    r = await post('update-tag', { ...base, newTag: '6.0' });
+    assert.strictEqual(r.status, 500);
+    await settle();
+    const timedOut = reports.pop();
+    assert.strictEqual(timedOut.unknown, true);
+    assert.strictEqual(timedOut.success, false);
+    fail.cmd = null; fail.timedOut = false;
 
     // a reporter that throws never changes the response
     files['/srv/app/docker-compose.yml'] = compose('reg:5000/api:${TAG:-latest}');
