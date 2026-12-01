@@ -39,9 +39,13 @@ require.cache[require.resolve('../services/ssh')] = {
 
 // Spy reporter in place of the real Jira service.
 const reports = [];
-const jiraStub = { throwOnReport: false };
+const jiraStub = { throwOnReport: false, active: true };
 require.cache[require.resolve('../services/jira')] = {
   exports: {
+    isActive: () => {
+      if (jiraStub.active === 'throw') throw new Error('bad config');
+      return jiraStub.active;
+    },
     reportComposeDeploy: (args) => {
       if (jiraStub.throwOnReport) throw new Error('boom');
       reports.push(args);
@@ -181,6 +185,17 @@ server.listen(0, async () => {
     assert.strictEqual(writeTimeout.success, false);
     assert.strictEqual(writeTimeout.unknown, false);
     fail.writeTimeout = false;
+
+    // pull-recreate with Jira off: no extra read, nothing reported; a Jira
+    // check that throws doesn't fail the deploy either
+    for (const active of [false, 'throw']) {
+      jiraStub.active = active;
+      r = await post('pull-recreate', base);
+      assert.strictEqual(r.status, 200, `${active}: ${await r.text()}`);
+      await settle();
+      assert.strictEqual(reports.length, 0, String(active));
+    }
+    jiraStub.active = true;
 
     // a timed-out pull deployed nothing: failed, not unknown
     fail.cmd = ' pull '; fail.timedOut = true;

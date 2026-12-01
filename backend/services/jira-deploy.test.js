@@ -340,13 +340,20 @@ const sent = () =>
     assert.strictEqual(await jira.reportComposeDeploy({}), null);
   });
 
-  fs.rmSync(dir, { recursive: true, force: true });
-  db.close();
-  fs.rmSync(tmp, { recursive: true, force: true });
-  if (failed) {
-    console.error(`\n${failed} test(s) failed`);
-    process.exit(1);
-  }
-  console.log("\nall jira deployment tests passed");
-  process.exit(0);
-})();
+})()
+  // Cleanup runs even if something outside a test() throws.
+  .catch((err) => {
+    failed++;
+    console.error(err);
+  })
+  .finally(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+    if (failed) {
+      console.error(`\n${failed} test(s) failed`);
+      process.exit(1);
+    }
+    console.log("\nall jira deployment tests passed");
+    process.exit(0);
+  });

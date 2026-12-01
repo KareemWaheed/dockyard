@@ -762,5 +762,6 @@ module.exports = {
   deploymentIssueKeys,
   reportComposeDeploy,
   reportCapRoverDeployRun,
+  isActive: () => !!activeCredentials(),
   resetCaches,
 };

@@ -139,6 +139,15 @@ async function currentImageRef(conn, stackPath, serviceName) {
   return resolveImageRef(imageLine, envContent);
 }
 
+// Never throws: a Jira config problem must not fail a deploy.
+function jiraActive() {
+  try {
+    return !!require('../services/jira').isActive();
+  } catch {
+    return false;
+  }
+}
+
 function reportDeployToJira(args) {
   try {
     if (args.imageRef) require('../services/jira').reportComposeDeploy(args);
@@ -273,7 +282,8 @@ router.post('/:env/:containerName/pull-recreate', async (req, res) => {
   let deployed = false;
   try {
     const conn = await connect(env, serverCfg);
-    imageRef = await imageRefBeforePull(conn, stackPath, serviceName);
+    // An extra SSH read, so only while Jira reporting is on.
+    if (jiraActive()) imageRef = await imageRefBeforePull(conn, stackPath, serviceName);
     await exec(conn, `${dc} ${composeArgs(res.locals.stack)} pull ${shellQuote(serviceName)}`);
     upStarted = true;
     await exec(conn, `${dc} ${composeArgs(res.locals.stack)} up -d --force-recreate ${shellQuote(serviceName)}`);
