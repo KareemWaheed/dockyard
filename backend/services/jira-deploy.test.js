@@ -55,6 +55,8 @@ const lastState = (env, container) =>
 
 let calls = [];
 let jiraDown = false;
+let jiraRejects = false;
+const delays = []; // per bulk call, ms to wait before answering (consumed in order)
 global.fetch = async (url, init = {}) => {
   calls.push({ url, init });
   const reply = (status, body) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
@@ -62,6 +64,9 @@ global.fetch = async (url, init = {}) => {
   if (url.endsWith("/_edge/tenant_info")) return reply(200, { cloudId: "cloud-1" });
   if (url.includes("/deployments/0.1/cloud/cloud-1/bulk")) {
     if (jiraDown) return reply(503, { message: "maintenance" });
+    const wait = delays.shift();
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    if (jiraRejects) return reply(202, { acceptedDeployments: [], rejectedDeployments: [{ key: {}, errors: [{ message: "bad env" }] }], unknownIssueKeys: [] });
     return reply(202, { acceptedDeployments: [{}], rejectedDeployments: [], unknownIssueKeys: [] });
   }
   return reply(404, {});
@@ -97,8 +102,8 @@ const sent = () =>
   });
 
   await test("saveConfig: keeps valid env-type overrides only", () => {
-    const r = jira.saveConfig({ envTypes: { stage: "staging", prod: "bogus", "bad key!": "testing" } });
-    assert.deepStrictEqual(r.envTypes, { stage: "staging" });
+    const r = jira.saveConfig({ envTypes: { stage: "staging", prod: "bogus", "dal stage": "testing", ["bad" + String.fromCharCode(1) + "key"]: "testing" } });
+    assert.deepStrictEqual(r.envTypes, { "dal stage": "testing", stage: "staging" });
     jira.saveConfig({ envTypes: {} });
   });
 
@@ -191,6 +196,31 @@ const sent = () =>
     await jira.reportComposeDeploy({ env: "uat", container: "api", imageRef: `${REG}:1.2`, oldTag: "1.1", success: true });
     assert.deepStrictEqual(sent()[0].issueKeys.slice().sort(), ["SI-2", "SI-3"]);
     assert.strictEqual(lastState("uat", "api"), c3);
+  });
+
+  await test("a rejected report still moves the recorded commit (a rejection won't change on retry)", async () => {
+    jiraRejects = true;
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      await jira.reportComposeDeploy({ env: "rej", container: "api", imageRef: `${REG}:1.1`, oldTag: null, success: true });
+    } finally {
+      console.error = origErr;
+      jiraRejects = false;
+    }
+    assert.strictEqual(lastState("rej", "api"), c2);
+  });
+
+  await test("quick successive deploys to one container record in deploy order", async () => {
+    calls = [];
+    delays.push(150, 0); // the first report is the slow one
+    const a = jira.reportComposeDeploy({ env: "race", container: "api", imageRef: `${REG}:1.1`, oldTag: null, success: true });
+    const b = jira.reportComposeDeploy({ env: "race", container: "api", imageRef: `${REG}:1.2`, oldTag: "1.1", success: true });
+    await Promise.all([a, b]);
+    assert.strictEqual(lastState("race", "api"), c3, "the later deploy's commit wins");
+    const [first, second] = sent();
+    assert.deepStrictEqual(second.issueKeys, ["SI-3"], "the second range starts at the first deploy's commit");
+    assert.ok(second.deploymentSequenceNumber > first.deploymentSequenceNumber);
   });
 
   await test("an image no Dockyard build pushed is skipped", async () => {

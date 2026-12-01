@@ -67,7 +67,9 @@ function normalizeEnvTypes(map) {
   // Sorted, so the stored config (and the UI's dirty check) doesn't depend on edit order.
   return Object.fromEntries(
     Object.entries(map)
-      .filter(([env, type]) => /^[A-Za-z0-9_.-]{1,200}$/.test(env) && ENV_TYPES.includes(type))
+      // Any env key Dockyard can have (they aren't charset-restricted), so every
+      // env the UI offers a selector for keeps its override.
+      .filter(([env, type]) => env.length <= 200 && !/[\x00-\x1f]/.test(env) && ENV_TYPES.includes(type))
       .sort(([a], [b]) => a.localeCompare(b))
   );
 }
@@ -522,12 +524,15 @@ function findBuildForImage(imageRef) {
     .prepare(
       "SELECT id, project, build_number, branch, commits_json, issue_keys_json, pushed_images_json FROM build_runs WHERE type = 'build' AND status = 'success' AND pushed_images_json LIKE ? ESCAPE '\\' ORDER BY id DESC"
     )
-    .all(`%${escapeLike(`:${imageTag(want)}"`)}%`);
-  return (
-    rows.find((r) =>
-      parseJson(r.pushed_images_json, []).some((img) => normalizeImageRef(img) === want)
-    ) || null
-  );
+    .iterate(`%${escapeLike(`:${imageTag(want)}"`)}%`);
+  // Stops at the newest match (a tag like "latest" matches every build).
+  for (const r of rows) {
+    if (parseJson(r.pushed_images_json, []).some((img) => normalizeImageRef(img) === want)) {
+      rows.return();
+      return r;
+    }
+  }
+  return null;
 }
 
 // Keys a deployment covers: the build's own keys plus every commit in the
@@ -581,9 +586,24 @@ function deploymentPayload({ build, env, tag, oldTag, container, state, url, doc
   };
 }
 
+// env/container → tail of its report queue. Reports for one container run one
+// after another, so each measures its range from the previous one's recorded
+// commit and they record in deploy order.
+const deployQueues = new Map();
+
+function enqueue(key, work) {
+  const run = (deployQueues.get(key) || Promise.resolve()).then(work);
+  deployQueues.set(key, run);
+  run.then(() => {
+    if (deployQueues.get(key) === run) deployQueues.delete(key);
+  });
+  return run;
+}
+
 // Shared tail. While Jira is off, a successful deploy just records its commit.
-// While on, the commit is recorded only once Jira accepted the report, so a
-// Jira outage doesn't lose that range: the next deploy covers it again.
+// While on, the commit is recorded once Jira answered (accepted or rejected —
+// a rejection won't change on retry), but not after a network or server
+// error, so an outage doesn't lose that range: the next deploy covers it.
 // Order and timestamp are captured up front so a slow report can't outrank a
 // later one. Never throws; resolves to the API result or null.
 function sendDeployment({ creds, build, env, container, tag, oldTag, state, url, success }) {
@@ -595,8 +615,9 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
   const lastUpdated = new Date().toISOString();
   const envTypes = getPublicConfig().envTypes;
   const label = `Deploy of ${build.project} #${build.build_number} to ${env}/${container} (${state})`;
-  return deploymentIssueKeys(build, env, container)
-    .then(async (keys) => {
+  return enqueue(`${env}\u0000${container}`, async () => {
+    try {
+      const keys = await deploymentIssueKeys(build, env, container);
       if (!keys.length) {
         if (success) recordDeployedCommit(env, container, build);
         return null;
@@ -607,14 +628,13 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
       });
       const result = await submit(creds, "deployments", [payload]);
       logResult(label, result);
-      if (success && !(result?.rejectedDeployments || []).length)
-        recordDeployedCommit(env, container, build);
+      if (success) recordDeployedCommit(env, container, build);
       return result;
-    })
-    .catch((err) => {
+    } catch (err) {
       console.error(`[JIRA] ${label} not reported: ${err.message}`);
       return null;
-    });
+    }
+  });
 }
 
 // A compose deploy (update-tag / pull-recreate) of `imageRef` to env/container.
