@@ -102,6 +102,37 @@ function getRecentCommits(projectKey, n = 3) {
   }
 }
 
+const HASH_RE = /^[0-9a-f]{7,40}$/;
+
+// True when `ancestor` is reachable from `descendant` (same commit counts).
+function isAncestor(projectKey, ancestor, descendant) {
+  if (!HASH_RE.test(ancestor) || !HASH_RE.test(descendant)) return false;
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
+      cwd: repoDir(projectKey), env: GIT_ENV, stdio: 'pipe', timeout: 10_000,
+    });
+    return true;
+  } catch {
+    return false; // exit 1 = not an ancestor; anything else (unknown commit) = can't tell
+  }
+}
+
+// Subjects of the commits in from..to (newest first), capped at `max`.
+// Returns null when the range can't be read, so callers can fall back.
+function getCommitSubjectsBetween(projectKey, from, to, max = 500) {
+  if (!HASH_RE.test(from) || !HASH_RE.test(to)) return null;
+  try {
+    const out = execFileSync(
+      'git',
+      ['log', `--max-count=${max}`, '--pretty=format:%s', `${from}..${to}`],
+      { cwd: repoDir(projectKey), env: GIT_ENV, stdio: 'pipe', timeout: 15_000, maxBuffer: 16 * 1024 * 1024 }
+    ).toString();
+    return out ? out.split('\n') : [];
+  } catch {
+    return null;
+  }
+}
+
 function getRemoteUrl(projectKey) {
   const dir = repoDir(projectKey);
   if (!fs.existsSync(dir)) return null;
@@ -163,6 +194,8 @@ module.exports = {
   listBranches,
   checkoutAndPull,
   getRecentCommits,
+  isAncestor,
+  getCommitSubjectsBetween,
   getRemoteUrl,
   setRemoteUrl,
   spawnBuild,

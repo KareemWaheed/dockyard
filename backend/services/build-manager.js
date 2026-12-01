@@ -34,6 +34,16 @@ const deployAborters = new Map();
 const buildQueue = []; // [{ project, branch, args, awsEnv, runId, buildNumber }]
 let buildRunning = false;
 
+// Jira reporting is best-effort and must never break or stall a build: any
+// error (even a synchronous one) is logged and swallowed.
+function jiraSafely(fnName, runId) {
+  try {
+    require("./jira")[fnName](runId);
+  } catch (err) {
+    console.error(`[JIRA] ${fnName} failed for run ${runId}: ${err.message}`);
+  }
+}
+
 function nextBuildNumber(project) {
   const row = db
     .prepare("SELECT MAX(build_number) as n FROM build_runs WHERE project = ?")
@@ -101,6 +111,7 @@ function finishRun(runId, exitCode, { status: statusOverride } = {}) {
     console.log(
       `[BUILD] Build #${runRow.build_number} for ${runRow.project} finished — status: ${status}, exit: ${exitCode}`
     );
+  if (runRow?.type === "build") jiraSafely("reportBuildRun", runId);
   emitter.emit(`run:${runId}:done`, { exitCode, status });
   if (runRow?.type === "build") _dequeueNext();
 }
@@ -160,6 +171,8 @@ function _runBuild(project, branch, args, awsEnv, runId, buildNumber) {
     runId
   );
   emitter.emit(`run:${runId}:meta`, { commits_json: commitsJson, branch });
+  jiraSafely("storeBuildIssueKeys", runId);
+  jiraSafely("reportBuildRun", runId);
 
   appendLog(runId, `Running ${proj.buildScript}...\n`);
   activeProcesses.set(runId, null);

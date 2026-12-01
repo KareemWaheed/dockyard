@@ -381,6 +381,34 @@ export async function deleteCapRoverTarget(id) {
   return r.json();
 }
 
+// Jira reporting settings. The client secret is write-only: GET returns hasSecret.
+export async function fetchJiraSettings() {
+  const r = await apiFetch(`${BASE}/settings/jira`);
+  if (!r.ok) throw await readError(r);
+  return r.json();
+}
+
+export async function updateJiraSettings(body) {
+  const r = await apiFetch(`${BASE}/settings/jira`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) throw await readError(r);
+  return r.json();
+}
+
+// Checks the credentials (token + site) without saving; failures throw with the reason.
+export async function testJiraSettings(body) {
+  const r = await apiFetch(`${BASE}/settings/jira/test`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) throw await readError(r);
+  return r.json();
+}
+
 // Trigger a CapRover deploy of an image pushed by a finished build run
 export async function deployRunToCapRover(
   project,
