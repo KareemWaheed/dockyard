@@ -213,11 +213,14 @@ const sent = () =>
     assert.strictEqual(lastState("rej", "api"), c2);
   });
 
-  await test("a permanent 4xx moves the recorded commit; a 429 keeps the range", async () => {
+  await test("a refused payload (400) moves the recorded commit; 429 and 403 keep the range", async () => {
     const origErr = console.error;
     console.error = () => {};
     try {
       jiraDown = 429;
+      await jira.reportComposeDeploy({ env: "fourxx", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
+      assert.strictEqual(lastState("fourxx", "api"), undefined);
+      jiraDown = 403; // missing permission: fixable, so the range is kept
       await jira.reportComposeDeploy({ env: "fourxx", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
       assert.strictEqual(lastState("fourxx", "api"), undefined);
       jiraDown = 400;
@@ -239,6 +242,16 @@ const sent = () =>
     const [first, second] = sent();
     assert.deepStrictEqual(second.issueKeys, ["SI-3"], "the second range starts at the first deploy's commit");
     assert.ok(second.deploymentSequenceNumber > first.deploymentSequenceNumber);
+  });
+
+  await test("a Jira-off record waits for a report still in flight on the same container", async () => {
+    delays.push(150);
+    const slow = jira.reportComposeDeploy({ env: "wait", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
+    jira.saveConfig({ enabled: false });
+    const off = jira.reportComposeDeploy({ env: "wait", container: "api", imageRef: `${REG}:1.2`, oldTag: "1.0", success: true });
+    await Promise.all([slow, off]);
+    jira.saveConfig({ enabled: true });
+    assert.strictEqual(lastState("wait", "api"), c3, "the later (Jira-off) deploy is not overwritten");
   });
 
   await test("an image no Dockyard build pushed is skipped", async () => {

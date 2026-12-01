@@ -591,8 +591,15 @@ function deploymentPayload({ build, env, tag, oldTag, container, state, url, doc
 // commit and they record in deploy order.
 const deployQueues = new Map();
 
+// Runs `work` after the key's previous task; a failing task never blocks the
+// next one, and the returned promise never rejects (errors are logged).
 function enqueue(key, work) {
-  const run = (deployQueues.get(key) || Promise.resolve()).then(work);
+  const run = (deployQueues.get(key) || Promise.resolve())
+    .then(work)
+    .catch((err) => {
+      console.error(`[JIRA] deploy report task failed: ${err.message}`);
+      return null;
+    });
   deployQueues.set(key, run);
   run.then(() => {
     if (deployQueues.get(key) === run) deployQueues.delete(key);
@@ -601,10 +608,11 @@ function enqueue(key, work) {
 }
 
 // Shared tail. While Jira is off, a successful deploy just records its commit.
-// While on, the commit is recorded once Jira answered for good (accepted,
-// rejected, or a permanent 4xx — none change on retry), but not after a
-// network error, a 5xx or a retryable 401/408/429, so an outage doesn't lose
-// that range: the next deploy covers it.
+// While on, the commit is recorded once Jira judged the report itself
+// (accepted, rejected, or a 400/422 for the payload — none change on retry),
+// but not after a network error, a 5xx, or a credentials/site/permission
+// error (401/403/404/...): those get fixed, and the next deploy then covers
+// the range.
 // Order and timestamp are captured up front so a slow report can't outrank a
 // later one. Never throws; resolves to the API result or null.
 function sendDeployment({ creds, build, env, container, tag, oldTag, state, url, success }) {
@@ -637,7 +645,7 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
       return result;
     } catch (err) {
       console.error(`[JIRA] ${label} not reported: ${err.message}`);
-      const permanent = err.status >= 400 && err.status < 500 && ![401, 408, 429].includes(err.status);
+      const permanent = err.status === 400 || err.status === 422; // the payload itself was refused
       if (success && permanent) recordDeployedCommit(env, container, build);
       return null;
     }
