@@ -104,6 +104,9 @@ function installFetch() {
       jira.extractIssueKeys(["SI-12_fix", "fix_SI-13", "ABC_SI-14", "SI-15a", "SI-123456789012"]),
       ["SI-12", "SI-13", "SI-14", "SI-15"]
     );
+    // Underscore project keys are unsupported consistently: the allow-list rejects them too.
+    assert.deepStrictEqual(jira.saveConfig({ projectKeys: "MY_PROJ, SI" }).projectKeys, ["SI"]);
+    jira.saveConfig({ projectKeys: [] });
   });
 
   await test("storeBuildIssueKeys: does no git work while Jira is not configured", () => {
@@ -180,16 +183,29 @@ function installFetch() {
     assert.deepStrictEqual(build("dev", c6, ["SI-6 more"]), ["SI-6"]);
   });
 
-  await test("computeBuildIssueKeys: a non-ancestor previous build is skipped", () => {
+  await test("computeBuildIssueKeys: a successful build on a diverged commit is not a baseline", () => {
+    // `side` forks at c1 (never built); the only built commits are on main.
     git("checkout", "-q", "-b", "side", c1);
-    const side = commit("DNWL-9 side work");
+    const side1 = commit("DNWL-9 side work");
+    assert.deepStrictEqual(build("side", side1, ["DNWL-9 side work"]), ["DNWL-9"]);
+    // A newer build on main must not use the side build: main's own builds bound it.
     git("checkout", "-q", "main");
-    const id = insertRun({ branch: "side", head: side });
-    // Builds at c2/c4 aren't ancestors of `side`; no baseline → recent commits only.
-    db.prepare("UPDATE build_runs SET commits_json = ? WHERE id = ?").run(
-      JSON.stringify([{ hash: side, subject: "DNWL-9 side work" }]), id
-    );
-    assert.deepStrictEqual(jira.storeBuildIssueKeys(id), ["DNWL-9"]);
+    const c7 = commit("SI-7 main work");
+    assert.deepStrictEqual(build("dev", c7, ["x"]), ["SI-7"]);
+  });
+
+  await test("computeBuildIssueKeys: a merge build doesn't re-claim commits built on either side", () => {
+    // main has been built at c7; build a feature branch, then the merge into main.
+    git("checkout", "-q", "-b", "feature"); // from main at c7
+    const f1 = commit("DNWL-20 feature work");
+    assert.deepStrictEqual(build("feature/DNWL-20", f1, ["x"]), ["DNWL-20"]);
+    git("checkout", "-q", "main");
+    const d1 = commit("SI-21 main work");
+    assert.deepStrictEqual(build("dev", d1, ["x"]), ["SI-21"]);
+    git("merge", "-q", "--no-ff", "-m", "Merge branch 'feature/DNWL-20' into 'main'", "feature");
+    const m = git("rev-parse", "HEAD");
+    // Both parents were built, so only the merge commit itself is new.
+    assert.deepStrictEqual(build("dev", m, ["x"]), ["DNWL-20"]);
   });
 
   installFetch();

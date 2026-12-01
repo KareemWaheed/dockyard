@@ -104,14 +104,14 @@ function getRecentCommits(projectKey, n = 3) {
 
 const HASH_RE = /^[0-9a-f]{7,40}$/;
 
-// Hashes reachable from `head` (head first, then nearer ancestors before farther
-// ones), capped at `max`. One git call; null when it can't be read.
+// Hashes reachable from `head` (head included; order not meaningful), capped at
+// `max`. One git call; null when it can't be read.
 function getAncestorHashes(projectKey, head, max = 5000) {
   if (!HASH_RE.test(head)) return null;
   try {
     const out = execFileSync(
       'git',
-      ['rev-list', '--topo-order', `--max-count=${max}`, head],
+      ['rev-list', `--max-count=${max}`, head],
       { cwd: repoDir(projectKey), env: GIT_ENV, stdio: 'pipe', timeout: 15_000, maxBuffer: 16 * 1024 * 1024 }
     ).toString().trim();
     return out ? out.split('\n') : [];
@@ -120,14 +120,15 @@ function getAncestorHashes(projectKey, head, max = 5000) {
   }
 }
 
-// Subjects of the commits in from..to (newest first), capped at `max`.
-// Returns null when the range can't be read, so callers can fall back.
-function getCommitSubjectsBetween(projectKey, from, to, max = 500) {
-  if (!HASH_RE.test(from) || !HASH_RE.test(to)) return null;
+// Subjects of commits reachable from `head` but from none of `excludes`
+// (newest first), capped at `max`. Exact across merges, unlike a from..to range.
+// Returns null when it can't be read, so callers can fall back.
+function getCommitSubjectsExcluding(projectKey, head, excludes, max = 500) {
+  if (!HASH_RE.test(head) || !excludes.length || !excludes.every((h) => HASH_RE.test(h))) return null;
   try {
     const out = execFileSync(
       'git',
-      ['log', `--max-count=${max}`, '--pretty=format:%s', `${from}..${to}`],
+      ['log', `--max-count=${max}`, '--pretty=format:%s', head, '--not', ...excludes],
       { cwd: repoDir(projectKey), env: GIT_ENV, stdio: 'pipe', timeout: 15_000, maxBuffer: 16 * 1024 * 1024 }
     ).toString();
     return out ? out.split('\n') : [];
@@ -198,7 +199,7 @@ module.exports = {
   checkoutAndPull,
   getRecentCommits,
   getAncestorHashes,
-  getCommitSubjectsBetween,
+  getCommitSubjectsExcluding,
   getRemoteUrl,
   setRemoteUrl,
   spawnBuild,

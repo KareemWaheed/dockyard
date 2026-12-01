@@ -5,7 +5,7 @@
 // pipeline and failures are only logged.
 const db = require("../db");
 const { encrypt, decryptField } = require("../encryption");
-const { getAncestorHashes, getCommitSubjectsBetween } = require("./git");
+const { getAncestorHashes, getCommitSubjectsExcluding } = require("./git");
 
 const CONFIG_KEY = "jira";
 const TOKEN_URL = "https://api.atlassian.com/oauth/token";
@@ -17,6 +17,8 @@ const HTTP_TIMEOUT_MS = 15_000;
 
 // A Jira key: project key (2–10 chars, starts with a letter) + number. Bounded
 // by anything but a letter/digit, so `SI-12_fix` and `fix_SI-12` still match.
+// Project keys with underscores (a non-default Jira key format) aren't
+// supported: `_` separates words in branch names far more often.
 const KEY_RE = /(?<![A-Za-z0-9])([A-Z][A-Z0-9]{1,9})-([1-9]\d{0,8})(?![0-9])/g;
 
 const STATE_BY_STATUS = {
@@ -48,7 +50,7 @@ function normalizeProjectKeys(keys) {
     ...new Set(
       list
         .map((k) => String(k).trim().toUpperCase())
-        .filter((k) => /^[A-Z][A-Z0-9_]{1,9}$/.test(k))
+        .filter((k) => /^[A-Z][A-Z0-9]{1,9}$/.test(k))
     ),
   ];
 }
@@ -150,11 +152,12 @@ function parseJson(text, fallback) {
   }
 }
 
-// Keys a build covers: the branch name plus every commit since the closest
-// ancestor commit that an earlier *successful* build of this project built (so a
-// fresh release branch still picks up everything since the last build it
-// descends from, and a failed build's tickets carry over to the next success).
-// Falls back to the run's recent commits.
+// Keys a build covers: the branch name plus every commit reachable from this one
+// but from no ancestor commit an earlier *successful* build of this project
+// built. So a fresh release branch picks up everything since the builds it
+// descends from, a merge doesn't re-claim commits already built on either side,
+// and a failed build's tickets carry over to the next success. Falls back to the
+// run's recent commits when no built ancestor is known.
 function computeBuildIssueKeys(runId) {
   const run = db
     .prepare(
@@ -179,19 +182,22 @@ function computeBuildIssueKeys(runId) {
       if (hash && !builtAt.has(hash))
         builtAt.set(hash, parseJson(prev.issue_keys_json, null));
     }
-    const ancestors = builtAt.size ? getAncestorHashes(run.project, head) : null;
-    const base = ancestors?.find((h) => builtAt.has(h));
-    if (base === head && Array.isArray(builtAt.get(head))) {
+    if (Array.isArray(builtAt.get(head))) {
       // Rebuild of a successfully built commit: it covers what that build covered.
       subjects = [];
       texts.push(...builtAt.get(head));
-    } else if (base && base !== head) {
-      subjects = getCommitSubjectsBetween(
-        run.project,
-        base,
-        head,
-        MAX_RANGE_COMMITS
+    } else if (builtAt.size) {
+      const ancestors = getAncestorHashes(run.project, head) || [];
+      const builtAncestors = ancestors.filter(
+        (h) => h !== head && builtAt.has(h)
       );
+      if (builtAncestors.length)
+        subjects = getCommitSubjectsExcluding(
+          run.project,
+          head,
+          builtAncestors,
+          MAX_RANGE_COMMITS
+        );
     }
   }
   if (!subjects) subjects = commits.map((c) => c.subject);
