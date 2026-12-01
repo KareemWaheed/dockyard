@@ -1,0 +1,79 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import * as api from '@/lib/api';
+import { renderApp } from '@/test/renderApp';
+import { setViewport } from '@/test/viewport';
+import { enableError } from '@/features/settings/JiraSection';
+
+vi.mock('@/lib/api');
+
+const saved = { enabled: true, site: 'smart.atlassian.net', clientId: 'cid', hasSecret: true, dockyardUrl: 'https://dock.example.com', projectKeys: ['SI', 'DNWL'] };
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  setViewport({ desktop: true });
+  api.fetchSettingsServers.mockResolvedValue([]);
+  api.fetchContainers.mockResolvedValue({ stacks: [], standalone: [] });
+  api.fetchHistory.mockResolvedValue([]);
+  api.fetchBuildRuns.mockResolvedValue({ runs: [], hasMore: false });
+  api.fetchProjects.mockResolvedValue({});
+  api.fetchJiraSettings.mockResolvedValue(saved);
+});
+
+describe('Jira settings', () => {
+  it('keeps the saved secret when the field is left blank', async () => {
+    api.updateJiraSettings.mockResolvedValue({ ...saved, clientId: 'cid2' });
+    renderApp('/settings/jira');
+    const user = userEvent.setup();
+    const id = await screen.findByLabelText('Client ID');
+    expect(screen.getByLabelText('Secret')).toHaveValue('');
+    expect(screen.getByText('Saved. Leave blank to keep it.')).toBeInTheDocument();
+    await user.clear(id);
+    await user.type(id, 'cid2');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.updateJiraSettings).toHaveBeenCalled());
+    const body = api.updateJiraSettings.mock.calls[0][0];
+    expect(body).toEqual({ enabled: true, site: 'smart.atlassian.net', clientId: 'cid2', dockyardUrl: 'https://dock.example.com', projectKeys: 'SI, DNWL' });
+    expect(body).not.toHaveProperty('clientSecret');
+    expect(body).not.toHaveProperty('hasSecret');
+  });
+
+  it('shows the test failure reason', async () => {
+    api.testJiraSettings.mockRejectedValue(new Error('POST https://api.atlassian.com/oauth/token returned 401'));
+    renderApp('/settings/jira');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Test connection' }));
+    expect(await screen.findByText(/Test failed: .*401/)).toBeInTheDocument();
+    expect(api.testJiraSettings).toHaveBeenCalledWith({ site: 'smart.atlassian.net', clientId: 'cid', clientSecret: undefined });
+  });
+});
+
+describe('enableError', () => {
+  const base = { enabled: true, site: 'smart.atlassian.net', clientId: 'c', clientSecret: '', hasSecret: true, dockyardUrl: 'https://dock.example.com' };
+  it('lists what is missing only when enabled', () => {
+    expect(enableError({ ...base, enabled: false, site: '', clientId: '', dockyardUrl: '' })).toBe('');
+    expect(enableError({ ...base, site: '', clientId: '  ', hasSecret: false, clientSecret: ' ', dockyardUrl: '' }))
+      .toBe('To enable reporting, fill in: site, client ID, secret, Dockyard URL');
+    expect(enableError(base)).toBe('');
+  });
+  it('checks the site and URL formats like the server', () => {
+    expect(enableError({ ...base, site: 'evil.com' })).toMatch(/atlassian\.net/);
+    expect(enableError({ ...base, enabled: false, dockyardUrl: 'https://u:p@dock.example.com' })).toMatch(/without a username/);
+    expect(enableError({ ...base, dockyardUrl: 'not a url' })).toMatch(/http\(s\) URL/);
+  });
+});
+
+describe('Jira settings test button', () => {
+  it('ignores a result that arrives after the fields changed', async () => {
+    let finish;
+    api.testJiraSettings.mockImplementation(() => new Promise((r) => { finish = r; }));
+    renderApp('/settings/jira');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Test connection' }));
+    await user.type(screen.getByLabelText('Client ID'), 'X');
+    finish({ ok: true, cloudId: 'c1' });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Test connection' })).toBeEnabled());
+    expect(screen.queryByText(/Connected to/)).not.toBeInTheDocument();
+  });
+});

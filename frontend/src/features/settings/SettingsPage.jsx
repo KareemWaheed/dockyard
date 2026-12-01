@@ -1,5 +1,5 @@
 import { NavLink, Navigate, useParams } from 'react-router';
-import { Bell, Cloud, Database, GitBranch, Hammer, HardDriveDownload, Server, Shield, Ship } from 'lucide-react';
+import { Bell, Cloud, Database, GitBranch, Hammer, HardDriveDownload, Server, Shield, Ship, Ticket } from 'lucide-react';
 import { PageHeader } from '@/app/PageHeader';
 import { cn } from '@/lib/utils';
 import ServersSection from '@/features/settings/ServersSection';
@@ -8,6 +8,7 @@ import BuildProjectsSection from '@/features/settings/BuildProjectsSection';
 import FlywaySection from '@/features/settings/FlywaySection';
 import CapRoverSection from '@/features/settings/CapRoverSection';
 import GitLabSection from '@/features/settings/GitLabSection';
+import JiraSection from '@/features/settings/JiraSection';
 import AwsSection from '@/features/settings/AwsSection';
 import VpnSection from '@/features/settings/VpnSection';
 import BackupSection from '@/features/settings/BackupSection';
@@ -19,6 +20,7 @@ export const SECTIONS = [
   { id: 'flyway', label: 'Flyway', icon: Database, Component: FlywaySection },
   { id: 'caprover', label: 'CapRover', icon: Ship, Component: CapRoverSection },
   { id: 'gitlab', label: 'GitLab', icon: GitBranch, Component: GitLabSection },
+  { id: 'jira', label: 'Jira', icon: Ticket, Component: JiraSection },
   { id: 'aws', label: 'AWS', icon: Cloud, Component: AwsSection },
   { id: 'vpn', label: 'FortiVPN', icon: Shield, Component: VpnSection },
   { id: 'backup', label: 'Backup & restore', icon: HardDriveDownload, Component: BackupSection },

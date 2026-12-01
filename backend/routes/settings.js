@@ -430,7 +430,37 @@ router.delete("/caprover-targets/:id", (req, res) => {
   res.json({ ok: true });
 });
 
+// ─── Jira ────────────────────────────────────────────────────────────────────
+// Stored in app_config under 'jira' with the client secret encrypted; these
+// routes never return the secret, and the generic /config routes refuse 'jira'.
+
+router.get("/jira", (req, res) => {
+  res.json(require("../services/jira").getPublicConfig());
+});
+
+router.put("/jira", (req, res) => {
+  const result = require("../services/jira").saveConfig(req.body || {});
+  if (result.error) return res.status(400).json({ error: result.error });
+  res.json(result);
+});
+
+router.post("/jira/test", async (req, res) => {
+  try {
+    res.json(await require("../services/jira").testConnection(req.body || {}));
+  } catch (err) {
+    // 422, not 5xx: proxies like Cloudflare replace 5xx bodies with their own page.
+    res.status(422).json({ ok: false, error: err.message });
+  }
+});
+
 // ─── App Config ──────────────────────────────────────────────────────────────
+
+// Keys with secrets have dedicated routes that encrypt and mask them.
+router.use("/config/:key", (req, res, next) => {
+  if (req.params.key === "jira")
+    return res.status(400).json({ error: "Use /api/settings/jira for Jira settings" });
+  next();
+});
 
 router.get("/config/:key", (req, res) => {
   const row = db
@@ -483,6 +513,7 @@ router.get("/export", (req, res) => {
 router.post("/import", (req, res) => {
   try {
     importConfig(db, req.body);
+    require("../services/jira").resetCaches(); // credentials may have changed
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: err.message });

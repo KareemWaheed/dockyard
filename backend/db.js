@@ -135,6 +135,10 @@ try {
 try {
   db.exec("ALTER TABLE build_runs ADD COLUMN pushed_images_json TEXT");
 } catch {}
+// JSON array of Jira issue keys the run covers (branch + commits since the last built ancestor)
+try {
+  db.exec("ALTER TABLE build_runs ADD COLUMN issue_keys_json TEXT");
+} catch {}
 
 // CapRover deploy targets — one row per (project, env). app_token is encrypted.
 db.exec(`

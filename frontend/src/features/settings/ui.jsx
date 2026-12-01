@@ -103,9 +103,10 @@ export function FormSheet({ open, onOpenChange, title, description, onSubmit, sa
 }
 
 // Loads one app-config key into an editable draft; `save` writes the draft back.
-export function useConfigDraft(key, { fromServer = (d) => d, toServer = (d) => d, label } = {}) {
+// Keys holding secrets pass their own fetchFn/updateFn (dedicated routes that mask them).
+export function useConfigDraft(key, { fromServer = (d) => d, toServer = (d) => d, label, fetchFn, updateFn } = {}) {
   const runCommand = useRunCommand();
-  const q = useQuery({ queryKey: settingsKeys.config(key), queryFn: () => fetchAppConfig(key) });
+  const q = useQuery({ queryKey: settingsKeys.config(key), queryFn: fetchFn ?? (() => fetchAppConfig(key)) });
   const [draft, setDraft] = useState(null);
   const [baseline, setBaseline] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -132,7 +133,7 @@ export function useConfigDraft(key, { fromServer = (d) => d, toServer = (d) => d
       pending: `Saving ${label}…`,
       success: success ?? `${label} saved`,
       failure: `Could not save ${label}`,
-      fn: async () => (await updateAppConfig(key, toServer(value))) ?? true,
+      fn: async () => (await (updateFn ?? ((v) => updateAppConfig(key, v)))(toServer(value))) ?? true,
       invalidate: [settingsKeys.config(key), ...invalidate],
     });
     setSaving(false);
