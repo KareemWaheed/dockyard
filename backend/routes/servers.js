@@ -25,8 +25,9 @@ const errorLine = (text) => {
 // The dashboard poll must not inherit the 15-minute deploy limit of `exec`.
 const POLL_PS_TIMEOUT_MS = 30000;
 
-// One manual stack's `compose ps` (as before stack detection). A channel that could not open
-// (no exit code, not a timeout) is retried once; a timeout is not retried. Returns { list } or
+// One manual stack's `compose ps` (as before stack detection). Any failure without an exit code
+// that is not a timeout (a channel that could not open, output that does not parse) is retried
+// once; a timeout is not retried. Returns { list } or
 // { error, exitCode }: `error` is one line only (the full text goes to the server log).
 async function manualPs(conn, dc, row) {
   const cmd = `${dc} -f ${shellQuote(row.path)} ps --all --format json`;

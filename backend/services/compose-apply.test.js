@@ -163,6 +163,37 @@ const base = { dc: DC, stackPath: STACK, upArgs: "'web'" };
   assert.strictEqual(r.files[STACK], 'old');
   assert.ok(!r.log.some((c) => c.includes('config -q')), 'no check or up after a failed write');
 
+  // a write that does not answer in time: its outcome is unknown (the remote write may still land
+  // after a restore), so nothing is restored and the error says to check the files
+  r = fakeRemote({ [STACK]: 'old', [ENV]: 'T=1\n' });
+  const realWrite = r.ssh.writeFile;
+  r.ssh.writeFile = async (c, p, content) => {
+    if (p === STACK) throw Object.assign(new Error('Command timed out after 900s and was abandoned; check the server'), { timedOut: true });
+    return realWrite(c, p, content);
+  };
+  await assert.rejects(
+    applyComposeChange(r.ssh, { ...base, files: [
+      { path: ENV, previous: 'T=1\n', next: 'T=2\n' },
+      { path: STACK, previous: 'old', next: 'new' },
+    ] }),
+    (err) => /^Write outcome unknown: writing \/srv\/sso\/docker-compose\.yml did not answer in time and may still complete, so nothing was restored\. \/srv\/sso\/\.env was fully written\. Check \/srv\/sso\/\.env and \/srv\/sso\/docker-compose\.yml by hand\./.test(err.message),
+  );
+  assert.strictEqual(r.files[ENV], 'T=2\n', 'nothing restored: a late write could otherwise leave the stack half-changed');
+  assert.ok(!r.log.includes(`write ${STACK}`) && r.log.filter((c) => c === `write ${ENV}`).length === 1, 'no restore writes');
+  // the permission step (touch/chmod) timing out: it may still complete too, so the same
+  r = fakeRemote({ [STACK]: 'old' }, { failOn: [{ match: 'touch ', message: 'Command timed out after 900s and was abandoned; check the server', props: { timedOut: true } }] });
+  await assert.rejects(
+    applyComposeChange(r.ssh, { ...base, files: [{ path: STACK, previous: 'old', next: 'new' }, { path: ENV, previous: null, next: 'A=1\n', createMode: '600' }] }),
+    (err) => /^Write outcome unknown: preparing \/srv\/sso\/\.env did not answer in time .*\/srv\/sso\/docker-compose\.yml was fully written/.test(err.message),
+  );
+  assert.strictEqual(r.files[STACK], 'new', 'left as written');
+  assert.ok(!r.log.some((c) => c.includes('config -q')), 'no check or up');
+  // readOptionalFile passes exec options through, and keeps the exit code on its own errors
+  let seenOpts;
+  await readOptionalFile({ exec: async (_c, _cmd, o) => { seenOpts = o; return 'x'; } }, {}, '/x/.env', { timeoutMs: 5 });
+  assert.deepStrictEqual(seenOpts, { timeoutMs: 5 });
+  await assert.rejects(readOptionalFile({ exec: async () => { throw Object.assign(new Error('Command failed (exit 4): '), { exitCode: 4 }); } }, {}, '/x/.env'), (err) => err.exitCode === 4);
+
   // a new .env (previous === null) and up fails: the .env is removed
   r = fakeRemote({ [STACK]: 'old' }, { failOn: [' up -d'] });
   await assert.rejects(

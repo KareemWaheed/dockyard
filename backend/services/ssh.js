@@ -91,7 +91,8 @@ async function exec(conn, command, options) {
   }
 }
 
-function runExec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
+// `input` (a Buffer or string) is written to the command's stdin, which is then closed.
+function runExec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS, input } = {}) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let stream = null;
@@ -130,6 +131,7 @@ function runExec(conn, command, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
         }
         return finish(resolve, stdout);
       });
+      if (input !== undefined) channel.end(input);
       return undefined;
     });
   });
@@ -139,10 +141,50 @@ async function readFile(conn, remotePath) {
   return exec(conn, `cat ${shellQuote(remotePath)}`);
 }
 
+// The content goes over the channel's stdin, never into the command line: a command line is
+// visible to every user of the server (ps, /proc/<pid>/cmdline), and files can hold secrets.
+// It first lands in a private temp file (mktemp: mode 600, in $TMPDIR, no write access to the
+// target's directory needed); only when its byte count equals what was sent is it copied into the
+// target IN PLACE (`cat tmp > target`). So a dropped connection never leaves the target empty or
+// cut short, and the target keeps its inode, owner, group, mode, hard links and bind mounts; a
+// symlinked target is written through. Before the in-place copy the current target is saved to a
+// second private temp file; if the copy itself fails part-way (e.g. disk full), that saved copy is
+// put back, so the target is never left half-written. POSIX tools only (mktemp, cat, wc, tr).
+function writeFileCommand(remotePath, byteLength) {
+  const p = shellQuote(remotePath);
+  const n = Number(byteLength);
+  if (!Number.isInteger(n) || n < 0) throw new Error('writeFileCommand needs the content byte length');
+  return [
+    // keep=1: the restore failed, so the backup (the only copy of the previous content) stays.
+    'cleanup() { if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi; if [ "$keep" != 1 ] && [ -n "$bak" ]; then rm -f -- "$bak"; fi; }',
+    'tmp=; bak=; had=0; copying=0; keep=0',
+    // Puts the saved content back (or removes a file that did not exist before).
+    `restore() { if [ "$had" = 1 ]; then cat "$bak" > ${p}; else rm -f -- ${p}; fi; }`,
+    // After a failed restore: keep the backup when there is previous content, and say where it is.
+    `unrestored() { if [ "$had" = 1 ]; then keep=1; printf '%s and restoring the previous content failed too; it is kept in %s\\n' "$1" "$bak" >&2; else printf '%s and the half-written new file %s could not be removed\\n' "$1" ${p} >&2; fi; }`,
+    // Run by the trap: further signals are ignored so the restore and cleanup are not cut short.
+    "onsignal() { trap '' HUP INT TERM PIPE; if [ \"$copying\" = 1 ]; then restore || unrestored 'interrupted while writing'; fi; cleanup; exit 1; }",
+    // A shell killed by a signal (HUP/INT/TERM, or PIPE when writing to a channel that is gone) must
+    // not leave copies of the content (maybe secrets) in $TMPDIR, nor a target cut short: killed
+    // during the in-place copy, it restores the saved content before removing the backup. sshd does
+    // not signal an exec without a pty when the channel closes (e.g. Dockyard's timeout): the shell
+    // then just finishes. SIGKILL cannot be trapped.
+    // If the restore itself fails, the backup is kept (private, in $TMPDIR) and its path printed.
+    // Set before the temp files exist, so a signal between the two mktemp calls leaves none behind.
+    "trap onsignal HUP INT TERM PIPE",
+    'tmp=$(mktemp) || exit 1',
+    'bak=$(mktemp) || { cleanup; exit 1; }',
+    `if ! cat > "$tmp"; then cleanup; exit 1; fi`,
+    `if [ "$(wc -c < "$tmp" | tr -d ' ')" != '${n}' ]; then echo "short write: received a different size than the ${n} bytes sent; the file was not changed" >&2; cleanup; exit 1; fi`,
+    `if [ -e ${p} ]; then cat ${p} > "$bak" || { echo "could not save the current file before writing; it was not changed" >&2; cleanup; exit 1; }; had=1; fi`,
+    `copying=1; if ! cat "$tmp" > ${p}; then if restore; then copying=0; if [ "$had" = 1 ]; then echo "writing failed part-way; the previous content was restored" >&2; else echo "writing failed part-way; the half-written new file was removed" >&2; fi; else keep=$had; copying=0; unrestored "writing failed part-way"; fi; cleanup; exit 1; fi; copying=0`,
+    'cleanup; exit 0',
+  ].join('; ');
+}
+
 async function writeFile(conn, remotePath, content) {
-  // Write via base64 to avoid any shell quoting issues with special characters
-  const b64 = Buffer.from(content).toString('base64');
-  await exec(conn, `echo '${b64}' | base64 -d > ${shellQuote(remotePath)}`);
+  const input = Buffer.from(content);
+  await exec(conn, writeFileCommand(remotePath, input.length), { input });
 }
 
 function disconnect(env) {
@@ -152,4 +194,4 @@ function disconnect(env) {
   }
 }
 
-module.exports = { DEFAULT_EXEC_TIMEOUT_MS, MAX_CHANNELS_PER_CONNECTION, acquireChannel, releaseChannel, connect, exec, readFile, writeFile, disconnect };
+module.exports = { DEFAULT_EXEC_TIMEOUT_MS, MAX_CHANNELS_PER_CONNECTION, acquireChannel, releaseChannel, connect, exec, readFile, writeFile, writeFileCommand, disconnect };

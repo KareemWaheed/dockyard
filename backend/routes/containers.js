@@ -197,7 +197,7 @@ router.post('/:env/:containerName/toggle-managed', async (req, res) => {
       return res.status(403).json({ error: 'Invalid managed password' });
     }
 
-    await withStackLock(stackLockKey(env, stackPath), async () => {
+    await withStackLock(stackLockKey(server, stackPath), async () => {
       const composeContent = await readFile(conn, stackPath);
       const updatedCompose = setManagedLabelInCompose(composeContent, serviceName, !!enabled);
       await applyComposeChange({ conn, exec, readFile, writeFile }, {
@@ -231,7 +231,7 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
   try {
     const conn = await connect(env, serverCfg);
     let oldTag = null;
-    await withStackLock(stackLockKey(env, stackPath), async () => {
+    await withStackLock(stackLockKey(server, stackPath), async () => {
       const composeContent = await readFile(conn, stackPath);
       const imageLine = getServiceImage(composeContent, serviceName) ?? '';
       const mode = detectMode(imageLine);
@@ -283,7 +283,7 @@ router.post('/:env/:containerName/update-env', async (req, res) => {
   const noteSnapshot = getNote(env, containerName);
   try {
     const conn = await connect(env, serverCfg);
-    await withStackLock(stackLockKey(env, stackPath), async () => {
+    await withStackLock(stackLockKey(server, stackPath), async () => {
       const composeContent = await readFile(conn, stackPath);
       const envPath = path.join(path.dirname(stackPath), '.env');
       const envContent = await readOptionalFile({ exec, readFile }, conn, envPath);

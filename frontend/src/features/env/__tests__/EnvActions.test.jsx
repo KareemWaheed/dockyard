@@ -57,8 +57,11 @@ describe('environment actions', () => {
     await user.click(await screen.findByRole('button', { name: 'Add service to Main' }));
     const dialog = await screen.findByRole('dialog');
     await user.type(within(dialog).getByLabelText('Service name'), 'cache');
-    await user.type(within(dialog).getByLabelText('Image'), 'redis:7');
-    await user.click(within(dialog).getByRole('button', { name: 'Create service' }));
-    await waitFor(() => expect(api.addService).toHaveBeenCalledWith('stage', 'id:1', { name: 'cache', image: 'redis:7', ports: [], environment: {}, restart: 'always' }));
+    await user.type(within(dialog).getByLabelText('Image repository'), 'redis');
+    await user.type(within(dialog).getByLabelText('Tag'), '7');
+    api.addService.mockResolvedValueOnce({ ok: true, preview: { yaml: 'cache:\n  image: redis:${TAG_CACHE}\n', env: [] } });
+    await user.click(within(dialog).getByRole('button', { name: 'Preview' }));
+    await user.click(await within(dialog).findByRole('button', { name: 'Create service' }));
+    await waitFor(() => expect(api.addService).toHaveBeenLastCalledWith('stage', 'id:1', { name: 'cache', image: 'redis', tag: '7', ports: [], environment: [], restart: 'always' }));
   });
 });

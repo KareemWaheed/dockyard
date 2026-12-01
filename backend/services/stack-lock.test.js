@@ -24,13 +24,18 @@ const tick = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.strictEqual(await after, 'after');
   assert.deepStrictEqual(log, ['fail start', 'after start', 'after end']);
 
-  // Keys: per environment and stack directory (the .env lives there).
-  assert.strictEqual(stackLockKey('stage', '/srv/a/docker-compose.yml'), stackLockKey('stage', '/srv/a/other.yml'));
-  assert.notStrictEqual(stackLockKey('stage', '/srv/a/docker-compose.yml'), stackLockKey('prod', '/srv/a/docker-compose.yml'));
-  assert.notStrictEqual(stackLockKey('stage', '/srv/a/docker-compose.yml'), stackLockKey('stage', '/srv/b/docker-compose.yml'));
+  // Keys: per host and stack directory (the .env lives there); env rows on one host share them.
+  const stage = { host: 'h1' };
+  assert.strictEqual(stackLockKey(stage, '/srv/a/docker-compose.yml'), stackLockKey(stage, '/srv/a/other.yml'));
+  assert.notStrictEqual(stackLockKey(stage, '/srv/a/docker-compose.yml'), stackLockKey({ host: 'h2' }, '/srv/a/docker-compose.yml'));
+  assert.notStrictEqual(stackLockKey(stage, '/srv/a/docker-compose.yml'), stackLockKey(stage, '/srv/b/docker-compose.yml'));
+  assert.strictEqual(stackLockKey(stage, '/srv/a/docker-compose.yml'), stackLockKey({ host: ' H1 ' }, '/srv/a/x.yml'), 'another env row on the same host');
+
+  // an env name instead of the server row is refused (a string has no .host: every host would share one key)
+  assert.throws(() => stackLockKey('stage', '/srv/a/docker-compose.yml'), /needs the server row/);
 
   for (const alias of ['/opt/app//dc.yml', '/opt/app/./dc.yml', '/opt/x/../app/dc.yml']) {
-    assert.strictEqual(stackLockKey('stage', alias), stackLockKey('stage', '/opt/app/dc.yml'), alias);
+    assert.strictEqual(stackLockKey(stage, alias), stackLockKey(stage, '/opt/app/dc.yml'), alias);
   }
 
   console.log('stack-lock tests passed');
