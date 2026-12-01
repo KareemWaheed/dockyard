@@ -77,7 +77,7 @@ function normalizeEnvTypes(map) {
 // Jira environment type for a Dockyard env key: an explicit override, else a
 // guess from the name (checked in this order, so "preprod" is staging).
 function environmentType(envKey, overrides = {}) {
-  if (overrides[envKey]) return overrides[envKey];
+  if (Object.hasOwn(overrides, envKey)) return overrides[envKey];
   const k = String(envKey).toLowerCase();
   // "non-prod" and "pre-production" are checked here, before "prod" can match them.
   if (/(^|[^a-z])(stg|stage|staging|uat|(pre|non)-?prod(uction)?)([^a-z]|$)/.test(k)) return "staging";
@@ -601,21 +601,26 @@ function enqueue(key, work) {
 }
 
 // Shared tail. While Jira is off, a successful deploy just records its commit.
-// While on, the commit is recorded once Jira answered (accepted or rejected —
-// a rejection won't change on retry), but not after a network or server
-// error, so an outage doesn't lose that range: the next deploy covers it.
+// While on, the commit is recorded once Jira answered for good (accepted,
+// rejected, or a permanent 4xx — none change on retry), but not after a
+// network error, a 5xx or a retryable 401/408/429, so an outage doesn't lose
+// that range: the next deploy covers it.
 // Order and timestamp are captured up front so a slow report can't outrank a
 // later one. Never throws; resolves to the API result or null.
 function sendDeployment({ creds, build, env, container, tag, oldTag, state, url, success }) {
+  const queueKey = `${env}\u0000${container}`;
   if (!creds) {
-    if (success) recordDeployedCommit(env, container, build);
-    return Promise.resolve(null);
+    // Queued too, so an earlier report still in flight can't overwrite it.
+    return enqueue(queueKey, () => {
+      if (success) recordDeployedCommit(env, container, build);
+      return null;
+    });
   }
   const sequence = nextSequence();
   const lastUpdated = new Date().toISOString();
   const envTypes = getPublicConfig().envTypes;
   const label = `Deploy of ${build.project} #${build.build_number} to ${env}/${container} (${state})`;
-  return enqueue(`${env}\u0000${container}`, async () => {
+  return enqueue(queueKey, async () => {
     try {
       const keys = await deploymentIssueKeys(build, env, container);
       if (!keys.length) {
@@ -632,6 +637,8 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
       return result;
     } catch (err) {
       console.error(`[JIRA] ${label} not reported: ${err.message}`);
+      const permanent = err.status >= 400 && err.status < 500 && ![401, 408, 429].includes(err.status);
+      if (success && permanent) recordDeployedCommit(env, container, build);
       return null;
     }
   });

@@ -63,7 +63,7 @@ global.fetch = async (url, init = {}) => {
   if (url.endsWith("/oauth/token")) return reply(200, { access_token: "tok", expires_in: 900 });
   if (url.endsWith("/_edge/tenant_info")) return reply(200, { cloudId: "cloud-1" });
   if (url.includes("/deployments/0.1/cloud/cloud-1/bulk")) {
-    if (jiraDown) return reply(503, { message: "maintenance" });
+    if (jiraDown) return reply(jiraDown === true ? 503 : jiraDown, { message: "maintenance" });
     const wait = delays.shift();
     if (wait) await new Promise((r) => setTimeout(r, wait));
     if (jiraRejects) return reply(202, { acceptedDeployments: [], rejectedDeployments: [{ key: {}, errors: [{ message: "bad env" }] }], unknownIssueKeys: [] });
@@ -93,6 +93,8 @@ const sent = () =>
     assert.strictEqual(t("nonprod"), "staging");
     assert.strictEqual(t("pre-production"), "staging");
     assert.strictEqual(t("stage", { stage: "production" }), "production");
+    assert.strictEqual(t("constructor"), "unmapped");
+    assert.strictEqual(t("toString", {}), "unmapped");
   });
 
   await test("envTypeGuesses: one guess per server and CapRover env", () => {
@@ -209,6 +211,22 @@ const sent = () =>
       jiraRejects = false;
     }
     assert.strictEqual(lastState("rej", "api"), c2);
+  });
+
+  await test("a permanent 4xx moves the recorded commit; a 429 keeps the range", async () => {
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      jiraDown = 429;
+      await jira.reportComposeDeploy({ env: "fourxx", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
+      assert.strictEqual(lastState("fourxx", "api"), undefined);
+      jiraDown = 400;
+      await jira.reportComposeDeploy({ env: "fourxx", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
+      assert.strictEqual(lastState("fourxx", "api"), c1);
+    } finally {
+      console.error = origErr;
+      jiraDown = false;
+    }
   });
 
   await test("quick successive deploys to one container record in deploy order", async () => {
