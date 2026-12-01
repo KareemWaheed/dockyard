@@ -2,10 +2,12 @@ import { useRef, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { NativeSelect } from '@/components/ui/native-select';
+import { useEnvKeys } from '@/lib/queries';
 import { fetchJiraSettings, testJiraSettings, updateJiraSettings } from '@/lib/api';
 import { Card, Field, LoadError, LoadingList, SaveBar, SectionHeader, SwitchField, useConfigDraft } from '@/features/settings/ui';
 
-// Server shape: { enabled, site, clientId, hasSecret, dockyardUrl, projectKeys[] }.
+// Server shape: { enabled, site, clientId, hasSecret, dockyardUrl, projectKeys[], envTypes{} }.
 // The secret is write-only: blank means "keep the saved one".
 const fromServer = (d) => ({
   enabled: !!d?.enabled,
@@ -15,7 +17,21 @@ const fromServer = (d) => ({
   hasSecret: !!d?.hasSecret,
   dockyardUrl: d?.dockyardUrl || '',
   projectKeys: (d?.projectKeys || []).join(', '),
+  envTypes: d?.envTypes || {},
 });
+
+export const ENV_TYPES = ['production', 'staging', 'testing', 'development', 'unmapped'];
+
+// Mirrors the server's guess (services/jira.js environmentType) for the "Auto" label.
+export function guessEnvType(envKey) {
+  const k = String(envKey).toLowerCase();
+  const has = (words) => new RegExp(`(^|[^a-z])(${words})([^a-z]|$)`).test(k);
+  if (has('stg|stage|staging|preprod|pre-prod|uat')) return 'staging';
+  if (has('prod|production|live')) return 'production';
+  if (has('test|testing|qa')) return 'testing';
+  if (has('dev|develop|development')) return 'development';
+  return 'unmapped';
+}
 const toServer = ({ hasSecret, clientSecret, ...rest }) => ({ ...rest, ...(clientSecret ? { clientSecret } : {}) });
 
 function isDockyardUrl(url) {
@@ -45,6 +61,7 @@ export function enableError(d) {
 }
 
 export default function JiraSection() {
+  const envKeys = useEnvKeys({ includeDisabled: true });
   const { q, draft, setDraft, dirty, save, saving } = useConfigDraft('jira', {
     label: 'Jira settings', fromServer, toServer, fetchFn: fetchJiraSettings, updateFn: updateJiraSettings,
   });
@@ -76,12 +93,12 @@ export default function JiraSection() {
     <>
       <SectionHeader
         title="Jira"
-        description="Report builds to Jira Cloud so they appear in each ticket's Development panel. A build is linked to every ticket key in its branch name and in the commits since the last build it descends from."
+        description="Report builds and deployments to Jira Cloud so they appear in each ticket's Development panel. A build is linked to every ticket key in its branch name and in the commits since the last build it descends from; a deployment, to every ticket since the commit last deployed to that environment."
       />
       {q.isError ? <LoadError what="Jira settings" error={q.error} /> : !draft ? <LoadingList /> : (
         <div className="space-y-4">
           <Card>
-            <SwitchField id="jira-enabled" label="Report builds to Jira" checked={draft.enabled} onCheckedChange={(v) => { setDraft((d) => ({ ...d, enabled: v })); setTestResult(null); }} />
+            <SwitchField id="jira-enabled" label="Report builds and deployments to Jira" checked={draft.enabled} onCheckedChange={(v) => { setDraft((d) => ({ ...d, enabled: v })); setTestResult(null); }} />
           </Card>
           <Card className="grid gap-4 sm:grid-cols-2">
             <Field label="Jira site" htmlFor="jira-site" hint="e.g. your-site.atlassian.net">
@@ -90,7 +107,7 @@ export default function JiraSection() {
             <Field label="Dockyard URL" htmlFor="jira-dockyard" hint="Public address of this Dockyard; Jira links each build here.">
               <Input id="jira-dockyard" className="h-10 font-mono" placeholder="https://dockyard.example.com" value={draft.dockyardUrl} onChange={set('dockyardUrl')} />
             </Field>
-            <Field label="Client ID" htmlFor="jira-client-id" hint="From Jira settings → Apps → OAuth credentials (Builds permission).">
+            <Field label="Client ID" htmlFor="jira-client-id" hint="From Jira settings → Apps → OAuth credentials (Builds and Deployments permissions).">
               <Input id="jira-client-id" className="h-10 font-mono" autoComplete="off" value={draft.clientId} onChange={set('clientId')} />
             </Field>
             <Field label="Secret" htmlFor="jira-secret" hint={draft.hasSecret ? 'Saved. Leave blank to keep it.' : undefined}>
@@ -110,6 +127,33 @@ export default function JiraSection() {
               )}
             </div>
           </Card>
+          {envKeys.length > 0 && (
+            <Card>
+              <h3 className="mb-1 text-sm font-semibold">Environment types</h3>
+              <p className="mb-3 text-xs text-muted-foreground">How each environment appears in Jira. Auto guesses from the name.</p>
+              <ul className="grid gap-3 sm:grid-cols-2">
+                {envKeys.map((env) => (
+                  <li key={env}>
+                    <Field label={env} htmlFor={`jira-env-${env}`}>
+                      <NativeSelect
+                        id={`jira-env-${env}`}
+                        value={draft.envTypes[env] || ''}
+                        onChange={(e) => setDraft((d) => {
+                          const next = { ...d.envTypes };
+                          if (e.target.value) next[env] = e.target.value;
+                          else delete next[env];
+                          return { ...d, envTypes: next };
+                        })}
+                      >
+                        <option value="">Auto ({guessEnvType(env)})</option>
+                        {ENV_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+                      </NativeSelect>
+                    </Field>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
         </div>
       )}
       {draft && <SaveBar dirty={dirty} saving={saving} onSave={() => save()} error={enableError(draft)} />}

@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import * as api from '@/lib/api';
 import { renderApp } from '@/test/renderApp';
 import { setViewport } from '@/test/viewport';
-import { enableError } from '@/features/settings/JiraSection';
+import { enableError, guessEnvType } from '@/features/settings/JiraSection';
 
 vi.mock('@/lib/api');
 
@@ -34,7 +34,7 @@ describe('Jira settings', () => {
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(api.updateJiraSettings).toHaveBeenCalled());
     const body = api.updateJiraSettings.mock.calls[0][0];
-    expect(body).toEqual({ enabled: true, site: 'smart.atlassian.net', clientId: 'cid2', dockyardUrl: 'https://dock.example.com', projectKeys: 'SI, DNWL' });
+    expect(body).toEqual({ enabled: true, site: 'smart.atlassian.net', clientId: 'cid2', dockyardUrl: 'https://dock.example.com', projectKeys: 'SI, DNWL', envTypes: {} });
     expect(body).not.toHaveProperty('clientSecret');
     expect(body).not.toHaveProperty('hasSecret');
   });
@@ -75,5 +75,28 @@ describe('Jira settings test button', () => {
     finish({ ok: true, cloudId: 'c1' });
     await waitFor(() => expect(screen.getByRole('button', { name: 'Test connection' })).toBeEnabled());
     expect(screen.queryByText(/Connected to/)).not.toBeInTheDocument();
+  });
+});
+
+describe('Jira environment types', () => {
+  it('guesses like the server', () => {
+    expect(['prod', 'dal-prod', 'stage', 'dal-stg', 'preprod', 'test', 'qa', 'dev', 'sso', 'productivity'].map(guessEnvType))
+      .toEqual(['production', 'production', 'staging', 'staging', 'staging', 'testing', 'testing', 'development', 'unmapped', 'unmapped']);
+  });
+
+  it('saves an override per environment and Auto clears it', async () => {
+    api.fetchSettingsServers.mockResolvedValue([{ id: 1, env_key: 'stage', name: 'Stage', enabled: 1, stacks: [] }, { id: 2, env_key: 'sso', name: 'SSO', enabled: 1, stacks: [] }]);
+    api.fetchJiraSettings.mockResolvedValue({ ...saved, envTypes: { stage: 'production' } });
+    api.updateJiraSettings.mockResolvedValue(saved);
+    renderApp('/settings/jira');
+    const user = userEvent.setup();
+    const sso = await screen.findByLabelText('sso');
+    expect(sso).toHaveValue('');
+    expect(screen.getByRole('option', { name: 'Auto (unmapped)' })).toBeInTheDocument();
+    await user.selectOptions(sso, 'testing');
+    await user.selectOptions(screen.getByLabelText('stage'), '');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.updateJiraSettings).toHaveBeenCalled());
+    expect(api.updateJiraSettings.mock.calls[0][0].envTypes).toEqual({ sso: 'testing' });
   });
 });

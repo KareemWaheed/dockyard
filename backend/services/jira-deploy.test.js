@@ -1,0 +1,203 @@
+// Run: node backend/services/jira-deploy.test.js
+const assert = require("assert");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { execFileSync } = require("child_process");
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dockyard-jira-deploy-"));
+process.env.DB_PATH = path.join(tmp, "test.db");
+process.env.CONFIG_PATH = path.join(tmp, "missing.json");
+process.env.ENCRYPTION_KEY = "c".repeat(64);
+
+const db = require("../db");
+const jira = require("./jira");
+const { repoDir } = require("./git");
+
+let failed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    console.log(`  ok  ${name}`);
+  } catch (err) {
+    failed++;
+    console.error(`  FAIL ${name}\n       ${err.stack}`);
+  }
+}
+
+const PROJECT = `__jiradeploy_${process.pid}`;
+const dir = repoDir(PROJECT);
+fs.mkdirSync(dir, { recursive: true });
+const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "pipe" }).toString().trim();
+git("init", "-q", "-b", "main");
+git("config", "user.email", "t@t");
+git("config", "user.name", "t");
+const commit = (msg) => {
+  git("commit", "-q", "--allow-empty", "-m", msg);
+  return git("rev-parse", "HEAD");
+};
+
+db.prepare("INSERT INTO app_config (key, value_json) VALUES ('projects', ?)").run(
+  JSON.stringify({ [PROJECT]: { name: "Backend", repo: "https://gitlab.example.com/g/backend.git" } })
+);
+
+let buildNo = 0;
+function insertBuild({ head, keys, images, status = "success", branch = "dev" }) {
+  buildNo++;
+  db.prepare(
+    "INSERT INTO build_runs (project, build_number, type, status, branch, commits_json, issue_keys_json, pushed_images_json, started_at) VALUES (?, ?, 'build', ?, ?, ?, ?, ?, datetime('now'))"
+  ).run(PROJECT, buildNo, status, branch, JSON.stringify([{ hash: head, subject: "x" }]), JSON.stringify(keys), JSON.stringify(images));
+  return buildNo;
+}
+const REG = "123.dkr.ecr.eu-west-1.amazonaws.com/namaa-backend";
+const lastState = (env, container) =>
+  db.prepare("SELECT commit_hash FROM jira_deploy_state WHERE env = ? AND container = ?").get(env, container)?.commit_hash;
+
+let calls = [];
+global.fetch = async (url, init = {}) => {
+  calls.push({ url, init });
+  const reply = (status, body) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
+  if (url.endsWith("/oauth/token")) return reply(200, { access_token: "tok", expires_in: 900 });
+  if (url.endsWith("/_edge/tenant_info")) return reply(200, { cloudId: "cloud-1" });
+  if (url.includes("/deployments/0.1/cloud/cloud-1/bulk")) return reply(202, { acceptedDeployments: [{}], rejectedDeployments: [], unknownIssueKeys: [] });
+  return reply(404, {});
+};
+const sent = () =>
+  calls.filter((c) => c.url.includes("/deployments/")).map((c) => JSON.parse(c.init.body).deployments[0]);
+
+(async () => {
+  console.log("jira deployments");
+
+  await test("environmentType: guesses from the env key, overrides win", () => {
+    const t = (k, o) => jira.environmentType(k, o);
+    assert.strictEqual(t("prod"), "production");
+    assert.strictEqual(t("dal-prod"), "production");
+    assert.strictEqual(t("stage"), "staging");
+    assert.strictEqual(t("dal-stg"), "staging");
+    assert.strictEqual(t("preprod"), "staging");
+    assert.strictEqual(t("test"), "testing");
+    assert.strictEqual(t("qa"), "testing");
+    assert.strictEqual(t("dev"), "development");
+    assert.strictEqual(t("sso"), "unmapped");
+    assert.strictEqual(t("productivity"), "unmapped");
+    assert.strictEqual(t("stage", { stage: "production" }), "production");
+  });
+
+  await test("saveConfig: keeps valid env-type overrides only", () => {
+    const r = jira.saveConfig({ envTypes: { stage: "staging", prod: "bogus", "bad key!": "testing" } });
+    assert.deepStrictEqual(r.envTypes, { stage: "staging" });
+    jira.saveConfig({ envTypes: {} });
+  });
+
+  const c1 = commit("SI-1 first");
+  const c2 = commit("SI-2 second");
+  const c3 = commit("SI-3 third");
+  const b1 = insertBuild({ head: c1, keys: ["SI-1"], images: [`${REG}:1.0`] });
+  insertBuild({ head: c2, keys: ["SI-2"], images: [`${REG}:1.1`] });
+  insertBuild({ head: c3, keys: ["SI-3"], images: [`${REG}:1.2`, `${REG}:latest`] });
+  insertBuild({ head: c3, keys: ["SI-3"], images: [`${REG}:1.3`], status: "failed" });
+
+  await test("findBuildForImage: exact ref, Docker Hub prefixes, latest wins, failures ignored", () => {
+    assert.strictEqual(jira.findBuildForImage(`${REG}:1.0`).build_number, b1);
+    assert.strictEqual(jira.findBuildForImage(`${REG}:1.3`), null, "failed build ignored");
+    assert.strictEqual(jira.findBuildForImage(`${REG}:9.9`), null);
+    assert.strictEqual(jira.findBuildForImage(""), null);
+    insertBuild({ head: c2, keys: ["SI-2"], images: ["docker.io/library/nginx:mutable"] });
+    const newer = insertBuild({ head: c3, keys: ["SI-3"], images: ["nginx:mutable"] });
+    assert.strictEqual(jira.findBuildForImage("nginx:mutable").build_number, newer);
+  });
+
+  await test("disabled: no API call, but the deployed commit is still recorded", async () => {
+    calls = [];
+    assert.strictEqual(await jira.reportComposeDeploy({ env: "prod", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true }), null);
+    assert.strictEqual(calls.length, 0);
+    assert.strictEqual(lastState("prod", "api"), c1);
+  });
+
+  jira.saveConfig({ enabled: true, site: "smart.atlassian.net", clientId: "cid", clientSecret: "sec", dockyardUrl: "https://dock.example.com" });
+
+  await test("first deploy to an env covers the build's own keys", async () => {
+    calls = [];
+    await jira.reportComposeDeploy({ env: "stage", container: "api", imageRef: `${REG}:1.1`, oldTag: "1.0", success: true });
+    const [d] = sent();
+    assert.deepStrictEqual(d.issueKeys, ["SI-2"]);
+    assert.strictEqual(d.state, "successful");
+    assert.strictEqual(d.environment.id, "stage");
+    assert.strictEqual(d.environment.type, "staging");
+    assert.strictEqual(d.pipeline.id, `dockyard-${PROJECT}`);
+    assert.strictEqual(d.pipeline.displayName, "Backend");
+    assert.strictEqual(d.url, "https://dock.example.com/env/stage/api");
+    assert.strictEqual(d.description, "api: 1.0 → 1.1");
+    assert.strictEqual(d.label, "1.1");
+    assert.strictEqual(d.deploymentSequenceNumber, d.updateSequenceNumber);
+    assert.strictEqual(lastState("stage", "api"), c2);
+  });
+
+  await test("a later deploy covers every commit since the last deployed one", async () => {
+    calls = [];
+    // prod last got c1; deploying c3 must also cover SI-2 (built, never deployed there).
+    await jira.reportComposeDeploy({ env: "prod", container: "api", imageRef: `${REG}:1.2`, oldTag: "1.0", success: true });
+    const [d] = sent();
+    assert.deepStrictEqual(d.issueKeys.slice().sort(), ["SI-2", "SI-3"]);
+    assert.strictEqual(d.environment.type, "production");
+    assert.strictEqual(lastState("prod", "api"), c3);
+  });
+
+  await test("a failed deploy is reported as failed and doesn't move the recorded commit", async () => {
+    calls = [];
+    await jira.reportComposeDeploy({ env: "stage", container: "api", imageRef: `${REG}:1.2`, oldTag: "1.1", success: false });
+    const [d] = sent();
+    assert.strictEqual(d.state, "failed");
+    assert.strictEqual(lastState("stage", "api"), c2);
+  });
+
+  await test("an image no Dockyard build pushed is skipped", async () => {
+    calls = [];
+    assert.strictEqual(await jira.reportComposeDeploy({ env: "stage", container: "engine", imageRef: "other/engine:idx44", oldTag: null, success: true }), null);
+    assert.strictEqual(calls.length, 0);
+    assert.strictEqual(lastState("stage", "engine"), undefined);
+  });
+
+  await test("sequence numbers strictly increase across deploys", async () => {
+    calls = [];
+    await jira.reportComposeDeploy({ env: "test", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
+    await jira.reportComposeDeploy({ env: "test", container: "api", imageRef: `${REG}:1.1`, oldTag: "1.0", success: true });
+    const [a, b] = sent();
+    assert.ok(b.deploymentSequenceNumber > a.deploymentSequenceNumber);
+  });
+
+  await test("CapRover deploy runs: success, failure, and cancel (unknown, not recorded)", async () => {
+    const insertDeployRun = (status, app) => {
+      buildNo++;
+      return db.prepare(
+        "INSERT INTO build_runs (project, build_number, type, status, args_json, started_at) VALUES (?, ?, 'deploy', ?, ?, datetime('now'))"
+      ).run(PROJECT, buildNo, status, JSON.stringify({ sourceBuildNumber: b1, env: "dev", app, image: `${REG}:1.0` })).lastInsertRowid;
+    };
+    calls = [];
+    await jira.reportCapRoverDeployRun(insertDeployRun("success", "web"));
+    await jira.reportCapRoverDeployRun(insertDeployRun("failed", "web"));
+    await jira.reportCapRoverDeployRun(insertDeployRun("cancelled", "web2"));
+    const ds = sent();
+    assert.deepStrictEqual(ds.map((d) => d.state), ["successful", "failed", "unknown"]);
+    assert.deepStrictEqual(ds[0].issueKeys, ["SI-1"]);
+    assert.strictEqual(ds[0].environment.type, "development");
+    assert.ok(ds[0].url.startsWith(`https://dock.example.com/builds/${PROJECT}/`));
+    assert.strictEqual(lastState("dev", "caprover/web"), c1);
+    assert.strictEqual(lastState("dev", "caprover/web2"), undefined);
+  });
+
+  await test("never throws: a broken run id or missing args resolves to null", async () => {
+    assert.strictEqual(await jira.reportCapRoverDeployRun(999999), null);
+    assert.strictEqual(await jira.reportComposeDeploy({}), null);
+  });
+
+  fs.rmSync(dir, { recursive: true, force: true });
+  db.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  if (failed) {
+    console.error(`\n${failed} test(s) failed`);
+    process.exit(1);
+  }
+  console.log("\nall jira deployment tests passed");
+  process.exit(0);
+})();

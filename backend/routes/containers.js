@@ -48,6 +48,51 @@ function readManagedPasswordFromAppEnv() {
 
 const FILE_EDIT_ACTIONS = ['update-tag', 'update-env', 'toggle-managed'];
 
+// ─── Jira deployment reporting (best-effort, never affects the response) ────
+
+// The image ref a compose image line runs with `tag` ("repo:tag"); null when
+// the repository part can't be read (digest pins, unresolved variables).
+function imageRefWithTag(imageLine, tag) {
+  if (!imageLine || !tag || imageLine.includes('@')) return null;
+  if (detectMode(imageLine) === 'env') {
+    const idx = imageLine.lastIndexOf(':${');
+    return idx > 0 ? `${imageLine.slice(0, idx)}:${tag}` : null;
+  }
+  const colon = literalTagColon(imageLine);
+  return `${colon === -1 ? imageLine : imageLine.slice(0, colon)}:${tag}`;
+}
+
+// The ref the service currently points at, resolving a ${VAR} tag from .env.
+async function currentImageRef(conn, stackPath, serviceName) {
+  const compose = await readFile(conn, stackPath);
+  const imageLine = getServiceImage(compose, serviceName) ?? '';
+  if (detectMode(imageLine) !== 'env') {
+    return imageRefWithTag(imageLine, literalTagColon(imageLine) === -1 ? 'latest' : imageLine.slice(literalTagColon(imageLine) + 1));
+  }
+  const envContent = await readOptionalFile({ exec, readFile }, conn, path.join(path.dirname(stackPath), '.env'));
+  return imageRefWithTag(imageLine, readEnvVar(envContent, extractTagVarName(imageLine)));
+}
+
+function reportDeployToJira(args) {
+  try {
+    require('../services/jira').reportComposeDeploy(args);
+  } catch (err) {
+    console.error(`[JIRA] deploy report failed for ${args.env}/${args.container}: ${err.message}`);
+  }
+}
+
+// pull-recreate doesn't know its image ref, so it's read back from the server —
+// only while Jira reporting is on, and after the response is sent.
+async function reportPullRecreateToJira(conn, { env, containerName, stackPath, serviceName, success }) {
+  try {
+    if (!conn || !require('../services/jira').isActive()) return;
+    const imageRef = await currentImageRef(conn, stackPath, serviceName);
+    if (imageRef) reportDeployToJira({ env, container: containerName, imageRef, oldTag: null, success });
+  } catch (err) {
+    console.error(`[JIRA] could not read the image of ${env}/${containerName}: ${err.message}`);
+  }
+}
+
 // Every action that runs compose commands or writes files must target a stack
 // configured for this server — never an arbitrary path from the request body.
 router.post('/:env/:containerName/:action', (req, res, next) => {
@@ -158,17 +203,20 @@ router.post('/:env/:containerName/pull-recreate', async (req, res) => {
   if (!dc) return res.status(400).json({ error: INVALID_COMPOSE_CMD });
   const startTime = Date.now();
   const noteSnapshot = getNote(env, containerName);
+  let conn = null;
   try {
-    const conn = await connect(env, serverCfg);
+    conn = await connect(env, serverCfg);
     await exec(conn, `${dc} ${composeArgs(res.locals.stack)} pull ${shellQuote(serviceName)}`);
     await exec(conn, `${dc} ${composeArgs(res.locals.stack)} up -d --force-recreate ${shellQuote(serviceName)}`);
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'pull-recreate', success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'pull-recreate', durationMs: Date.now() - startTime, success: true }).catch(() => {});
     res.json({ ok: true });
+    reportPullRecreateToJira(conn, { env, containerName, stackPath, serviceName, success: true });
   } catch (err) {
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'pull-recreate', success: false, errorMessage: err.message, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'pull-recreate', success: false, error: err.message }).catch(() => {});
     res.status(500).json({ error: err.message });
+    reportPullRecreateToJira(conn, { env, containerName, stackPath, serviceName, success: false });
   }
 });
 
@@ -228,13 +276,15 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
   if (!dc) return res.status(400).json({ error: INVALID_COMPOSE_CMD });
   const startTime = Date.now();
   const noteSnapshot = getNote(env, containerName);
+  let oldTag = null;
+  let deployedRef = null; // image ref being deployed, for the Jira report
   try {
     const conn = await connect(env, serverCfg);
-    let oldTag = null;
     await withStackLock(stackLockKey(server, stackPath), async () => {
       const composeContent = await readFile(conn, stackPath);
       const imageLine = getServiceImage(composeContent, serviceName) ?? '';
       const mode = detectMode(imageLine);
+      deployedRef = imageRefWithTag(imageLine, newTag);
 
       let file;
       if (mode === 'env') {
@@ -258,10 +308,12 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'update-tag', oldTag, newTag, success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'update-tag', fromTag: oldTag, toTag: newTag, durationMs: Date.now() - startTime, success: true }).catch(() => {});
     res.json({ ok: true });
+    if (deployedRef) reportDeployToJira({ env, container: containerName, imageRef: deployedRef, oldTag, success: true });
   } catch (err) {
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'update-tag', success: false, errorMessage: err.message, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'update-tag', success: false, error: err.message }).catch(() => {});
     res.status(500).json({ error: err.message });
+    if (deployedRef) reportDeployToJira({ env, container: containerName, imageRef: deployedRef, oldTag, success: false });
   }
 });
 

@@ -28,7 +28,7 @@ server.listen(0, async () => {
     let r = await json("GET", "/jira");
     assert.strictEqual(r.status, 200);
     assert.deepStrictEqual(await r.json(), {
-      enabled: false, site: "", clientId: "", hasSecret: false, dockyardUrl: "", projectKeys: [],
+      enabled: false, site: "", clientId: "", hasSecret: false, dockyardUrl: "", projectKeys: [], envTypes: {},
     });
 
     // Enabling without credentials is refused.
