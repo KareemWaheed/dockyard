@@ -269,11 +269,13 @@ router.post('/:env/:containerName/pull-recreate', async (req, res) => {
   const startTime = Date.now();
   const noteSnapshot = getNote(env, containerName);
   let imageRef = null; // what's being pulled, for the Jira report
+  let upStarted = false;
   let deployed = false;
   try {
     const conn = await connect(env, serverCfg);
     imageRef = await imageRefBeforePull(conn, stackPath, serviceName);
     await exec(conn, `${dc} ${composeArgs(res.locals.stack)} pull ${shellQuote(serviceName)}`);
+    upStarted = true;
     await exec(conn, `${dc} ${composeArgs(res.locals.stack)} up -d --force-recreate ${shellQuote(serviceName)}`);
     deployed = true;
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'pull-recreate', success: true, durationMs: Date.now() - startTime, noteSnapshot });
@@ -284,8 +286,9 @@ router.post('/:env/:containerName/pull-recreate', async (req, res) => {
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'pull-recreate', success: false, errorMessage: err.message, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'pull-recreate', success: false, error: err.message }).catch(() => {});
     res.status(500).json({ error: err.message });
-    // Deployed if `up` went through (a later step failed); unknown if it timed out.
-    reportDeployToJira({ env, container: containerName, imageRef, oldTag: null, success: deployed, unknown: !deployed && !!err.timedOut });
+    // Deployed if `up` went through (a later step failed); unknown only if `up`
+    // itself timed out (a timed-out pull deployed nothing).
+    reportDeployToJira({ env, container: containerName, imageRef, oldTag: null, success: deployed, unknown: !deployed && upStarted && !!err.timedOut });
   }
 });
 

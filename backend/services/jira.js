@@ -9,6 +9,7 @@ const {
   getAncestorHashes,
   getCommitSubjectsExcluding,
   getCommitSubjectsExcludingAsync,
+  commitExistsAsync,
 } = require("./git");
 
 const CONFIG_KEY = "jira";
@@ -553,7 +554,9 @@ async function deploymentIssueKeys(build, env, container) {
   if (head && last?.commit_hash && last.project === build.project && last.commit_hash !== head) {
     const range = await getCommitSubjectsExcludingAsync(build.project, head, [last.commit_hash], MAX_RANGE_COMMITS);
     if (range) texts.push(...range);
-    else complete = false;
+    // A recorded commit that no longer exists (force-push + gc, re-clone) can
+    // never be read again: that range is gone, so don't block recording on it.
+    else complete = (await commitExistsAsync(build.project, last.commit_hash)) === false;
   }
   return { keys: extractIssueKeys(texts, getPublicConfig().projectKeys).slice(0, MAX_KEYS), complete };
 }

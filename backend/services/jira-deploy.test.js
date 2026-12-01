@@ -189,19 +189,29 @@ const sent = () =>
     assert.strictEqual(lastState("stage", "api"), c2);
   });
 
-  await test("an unreadable commit range still reports the build's keys but keeps the range", async () => {
-    // The recorded commit isn't in the repo, so `git log` fails.
+  await test("a recorded commit that no longer exists (force-push) doesn't block recording", async () => {
     db.prepare("INSERT INTO jira_deploy_state (env, container, project, commit_hash, updated_at) VALUES ('gone', 'api', ?, ?, datetime('now'))").run(PROJECT, "f".repeat(40));
+    calls = [];
+    await jira.reportComposeDeploy({ env: "gone", container: "api", imageRef: `${REG}:1.2`, oldTag: null, success: true });
+    assert.deepStrictEqual(sent()[0].issueKeys, ["SI-3"]);
+    assert.strictEqual(lastState("gone", "api"), c3, "the lost range can't be recovered, so recording moves on");
+  });
+
+  await test("a temporarily unreadable range (no clone) reports the build's keys but keeps the range", async () => {
+    db.prepare("INSERT INTO jira_deploy_state (env, container, project, commit_hash, updated_at) VALUES ('noclone', 'api', ?, ?, datetime('now'))").run(PROJECT, c1);
+    const moved = `${dir}.away`;
+    fs.renameSync(dir, moved);
     calls = [];
     const origWarn = console.warn;
     console.warn = () => {};
     try {
-      await jira.reportComposeDeploy({ env: "gone", container: "api", imageRef: `${REG}:1.2`, oldTag: null, success: true });
+      await jira.reportComposeDeploy({ env: "noclone", container: "api", imageRef: `${REG}:1.2`, oldTag: null, success: true });
     } finally {
       console.warn = origWarn;
+      fs.renameSync(moved, dir);
     }
     assert.deepStrictEqual(sent()[0].issueKeys, ["SI-3"]);
-    assert.strictEqual(lastState("gone", "api"), "f".repeat(40), "not moved past an unread range");
+    assert.strictEqual(lastState("noclone", "api"), c1, "not moved past an unread range");
   });
 
   await test("a Jira outage doesn't lose the range: the next deploy covers it again", async () => {

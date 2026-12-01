@@ -158,6 +158,25 @@ function getCommitSubjectsExcludingAsync(projectKey, head, excludes, max = 500) 
   });
 }
 
+// Whether the commit exists in the clone: true / false, or null when it can't
+// be told (no clone, git missing, timed out).
+function commitExistsAsync(projectKey, hash) {
+  if (!HASH_RE.test(hash)) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let cwd;
+    try {
+      cwd = repoDir(projectKey);
+    } catch {
+      return resolve(null);
+    }
+    if (!fs.existsSync(cwd)) return resolve(null);
+    execFile('git', ['cat-file', '-e', `${hash}^{commit}`], { cwd, env: GIT_ENV, timeout: 10_000 }, (err) => {
+      if (!err) return resolve(true);
+      resolve(err.killed || typeof err.code !== 'number' ? null : false);
+    });
+  });
+}
+
 function getRemoteUrl(projectKey) {
   const dir = repoDir(projectKey);
   if (!fs.existsSync(dir)) return null;
@@ -222,6 +241,7 @@ module.exports = {
   getAncestorHashes,
   getCommitSubjectsExcluding,
   getCommitSubjectsExcludingAsync,
+  commitExistsAsync,
   getRemoteUrl,
   setRemoteUrl,
   spawnBuild,

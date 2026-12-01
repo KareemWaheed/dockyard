@@ -103,7 +103,7 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
     // error says what is known about each file, for a check by hand.
     if (err.timedOut) {
       const before = written.slice(0, -1).map((w) => w.file.path);
-      throw Object.assign(new Error(`Write outcome unknown: ${last.contentAttempted ? 'writing' : 'preparing'} ${last.file.path} did not answer in time and may still complete, so nothing was restored.${before.length ? ` ${before.join(' and ')} ${before.length > 1 ? 'were' : 'was'} fully written.` : ''} Check ${written.map((w) => w.file.path).join(' and ')} by hand. ${err.message}`), { outcomeUnknown: true });
+      throw new Error(`Write outcome unknown: ${last.contentAttempted ? 'writing' : 'preparing'} ${last.file.path} did not answer in time and may still complete, so nothing was restored.${before.length ? ` ${before.join(' and ')} ${before.length > 1 ? 'were' : 'was'} fully written.` : ''} Check ${written.map((w) => w.file.path).join(' and ')} by hand. ${err.message}`);
     }
     throw new Error(`Writing ${last.file.path} failed: ${err.message} ${await restore()}`);
   }

@@ -169,6 +169,15 @@ server.listen(0, async () => {
     assert.strictEqual(timedOut.unknown, true);
     assert.strictEqual(timedOut.success, false);
     fail.cmd = null; fail.timedOut = false;
+    // a timed-out pull deployed nothing: failed, not unknown
+    fail.cmd = ' pull '; fail.timedOut = true;
+    r = await post('pull-recreate', base);
+    assert.strictEqual(r.status, 500);
+    await settle();
+    const pullTimeout = reports.pop();
+    assert.strictEqual(pullTimeout.success, false);
+    assert.strictEqual(pullTimeout.unknown, false);
+    fail.cmd = null; fail.timedOut = false;
 
     // a reporter that throws never changes the response
     files['/srv/app/docker-compose.yml'] = compose('reg:5000/api:${TAG:-latest}');
