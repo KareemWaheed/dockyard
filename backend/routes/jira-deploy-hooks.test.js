@@ -36,10 +36,9 @@ require.cache[require.resolve('../services/ssh')] = {
 
 // Spy reporter in place of the real Jira service.
 const reports = [];
-const jiraStub = { active: true, throwOnReport: false };
+const jiraStub = { throwOnReport: false };
 require.cache[require.resolve('../services/jira')] = {
   exports: {
-    isActive: () => jiraStub.active,
     reportComposeDeploy: (args) => {
       if (jiraStub.throwOnReport) throw new Error('boom');
       reports.push(args);
@@ -59,6 +58,7 @@ app.use('/api/containers', require('./containers'));
 const server = http.createServer(app);
 const base = { stackPath: '/srv/app/docker-compose.yml', serviceName: 'web', stackName: 'App' };
 const settle = () => new Promise((r) => setTimeout(r, 50));
+const compose = (image) => `services:\n  web:\n    image: "${image}"\n`;
 
 server.listen(0, async () => {
   const { port } = server.address();
@@ -75,14 +75,14 @@ server.listen(0, async () => {
     assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg.example.com/team/api:2.0', oldTag: '1.0', success: true });
 
     // env mode: tag from .env, registry with a port
-    files['/srv/app/docker-compose.yml'] = 'services:\n  web:\n    image: "reg:5000/api:${TAG:-latest}"\n';
+    files['/srv/app/docker-compose.yml'] = compose('reg:5000/api:${TAG:-latest}');
     files['/srv/app/.env'] = 'TAG=2.0\n';
     r = await post('update-tag', { ...base, newTag: '3.0' });
     assert.strictEqual(r.status, 200, await r.text());
     await settle();
     assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:3.0', oldTag: '2.0', success: true });
 
-    // a failing deploy is reported as failed, with the same ref
+    // a deploy that fails after the edit is reported as failed, with the same ref
     fail.cmd = 'up -d';
     r = await post('update-tag', { ...base, newTag: '4.0' });
     assert.strictEqual(r.status, 500);
@@ -92,22 +92,68 @@ server.listen(0, async () => {
     assert.strictEqual(failed.imageRef, 'reg:5000/api:4.0');
     fail.cmd = null;
 
-    // pull-recreate reads the current ref back (env mode)
+    // update-tag with registry variables in compose mode resolves them from .env
+    files['/srv/app/docker-compose.yml'] = 'services:\n  web:\n    image: ${REG}/api:1.0\n';
+    files['/srv/app/.env'] = 'REG=reg.example.com\n';
+    r = await post('update-tag', { ...base, newTag: '1.1' });
+    assert.strictEqual(r.status, 200, await r.text());
+    await settle();
+    assert.strictEqual(reports.pop().imageRef, 'reg.example.com/api:1.1');
+
+    // an edit refused before any deploy (no tag to replace) isn't a failed deployment
+    files['/srv/app/docker-compose.yml'] = 'services:\n  web:\n    image: reg/api\n';
+    r = await post('update-tag', { ...base, newTag: '2.0' });
+    assert.strictEqual(r.status, 500);
+    await settle();
+    assert.strictEqual(reports.length, 0);
+
+    // pull-recreate reads the ref before pulling (env mode)
+    files['/srv/app/docker-compose.yml'] = compose('reg:5000/api:${TAG:-latest}');
     files['/srv/app/.env'] = 'TAG=mutable\n';
     r = await post('pull-recreate', base);
     assert.strictEqual(r.status, 200, await r.text());
     await settle();
     assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: true });
 
-    // pull-recreate with Jira off: nothing read or reported
-    jiraStub.active = false;
+    // a failed pull is reported as failed, for the ref that was being pulled
+    fail.cmd = ' pull ';
     r = await post('pull-recreate', base);
-    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.status, 500);
     await settle();
-    assert.strictEqual(reports.length, 0);
-    jiraStub.active = true;
+    assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: false });
+    fail.cmd = null;
+
+    // image refs resolved from .env and compose defaults
+    const cases = [
+      ['${REG}/team/api:${TAG}', 'REG=reg.example.com\nTAG=7.1\n', 'reg.example.com/team/api:7.1'],
+      ['reg/api:${TAG:-1.2}', 'OTHER=x\n', 'reg/api:1.2'],
+      ['reg/api:${TAG-1.3}', '', 'reg/api:1.3'],
+      ['reg/api:${TAG:-x${SUF}}', 'SUF=9\n', 'reg/api:x9'],
+      ['reg:5000/api', '', 'reg:5000/api:latest'],
+      ['${REG:-reg:5000}/api:2.0', '', 'reg:5000/api:2.0'],
+    ];
+    for (const [image, env, want] of cases) {
+      files['/srv/app/docker-compose.yml'] = compose(image);
+      files['/srv/app/.env'] = env;
+      r = await post('pull-recreate', base);
+      assert.strictEqual(r.status, 200, `${image}: ${await r.text()}`);
+      await settle();
+      assert.strictEqual(reports.pop()?.imageRef, want, image);
+    }
+
+    // unresolvable variables and digest pins: not reported (the deploy still succeeds)
+    for (const image of ['${MISSING}/api:1.0', 'reg/api@sha256:abc']) {
+      files['/srv/app/docker-compose.yml'] = compose(image);
+      files['/srv/app/.env'] = '';
+      r = await post('pull-recreate', base);
+      assert.strictEqual(r.status, 200, image);
+      await settle();
+      assert.strictEqual(reports.length, 0, image);
+    }
 
     // a reporter that throws never changes the response
+    files['/srv/app/docker-compose.yml'] = compose('reg:5000/api:${TAG:-latest}');
+    files['/srv/app/.env'] = 'TAG=mutable\n';
     jiraStub.throwOnReport = true;
     const origErr = console.error;
     console.error = () => {};
@@ -121,13 +167,6 @@ server.listen(0, async () => {
       console.error = origErr;
       jiraStub.throwOnReport = false;
     }
-
-    // digest-pinned images can't be mapped to a build: not reported
-    files['/srv/app/docker-compose.yml'] = 'services:\n  web:\n    image: reg/api@sha256:abc\n';
-    r = await post('pull-recreate', base);
-    assert.strictEqual(r.status, 200);
-    await settle();
-    assert.strictEqual(reports.length, 0);
 
     console.log('jira deploy hook tests passed');
   } catch (err) {

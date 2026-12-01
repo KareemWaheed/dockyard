@@ -54,12 +54,16 @@ const lastState = (env, container) =>
   db.prepare("SELECT commit_hash FROM jira_deploy_state WHERE env = ? AND container = ?").get(env, container)?.commit_hash;
 
 let calls = [];
+let jiraDown = false;
 global.fetch = async (url, init = {}) => {
   calls.push({ url, init });
   const reply = (status, body) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
   if (url.endsWith("/oauth/token")) return reply(200, { access_token: "tok", expires_in: 900 });
   if (url.endsWith("/_edge/tenant_info")) return reply(200, { cloudId: "cloud-1" });
-  if (url.includes("/deployments/0.1/cloud/cloud-1/bulk")) return reply(202, { acceptedDeployments: [{}], rejectedDeployments: [], unknownIssueKeys: [] });
+  if (url.includes("/deployments/0.1/cloud/cloud-1/bulk")) {
+    if (jiraDown) return reply(503, { message: "maintenance" });
+    return reply(202, { acceptedDeployments: [{}], rejectedDeployments: [], unknownIssueKeys: [] });
+  }
   return reply(404, {});
 };
 const sent = () =>
@@ -80,7 +84,16 @@ const sent = () =>
     assert.strictEqual(t("dev"), "development");
     assert.strictEqual(t("sso"), "unmapped");
     assert.strictEqual(t("productivity"), "unmapped");
+    assert.strictEqual(t("non-prod"), "staging");
+    assert.strictEqual(t("nonprod"), "staging");
+    assert.strictEqual(t("pre-production"), "staging");
     assert.strictEqual(t("stage", { stage: "production" }), "production");
+  });
+
+  await test("envTypeGuesses: one guess per server and CapRover env", () => {
+    db.prepare("INSERT INTO servers (env_key, name, host, ssh_username) VALUES ('prod','p','h','u'), ('non-prod','n','h','u')").run();
+    db.prepare("INSERT INTO caprover_targets (project, env_key, name, caprover_url, app_name, app_token) VALUES ('x','dal-stg','n','u','a','t')").run();
+    assert.deepStrictEqual(jira.envTypeGuesses(), { "dal-stg": "staging", "non-prod": "staging", prod: "production" });
   });
 
   await test("saveConfig: keeps valid env-type overrides only", () => {
@@ -105,6 +118,16 @@ const sent = () =>
     insertBuild({ head: c2, keys: ["SI-2"], images: ["docker.io/library/nginx:mutable"] });
     const newer = insertBuild({ head: c3, keys: ["SI-3"], images: ["nginx:mutable"] });
     assert.strictEqual(jira.findBuildForImage("nginx:mutable").build_number, newer);
+    assert.strictEqual(jira.findBuildForImage("index.docker.io/library/nginx:mutable").build_number, newer);
+    // Tags with LIKE wildcards match only themselves.
+    const odd = insertBuild({ head: c1, keys: ["SI-1"], images: ["reg/odd:1_0%rc"] });
+    assert.strictEqual(jira.findBuildForImage("reg/odd:1_0%rc").build_number, odd);
+    assert.strictEqual(jira.findBuildForImage("reg/odd:1x0yrc"), null);
+  });
+
+  await test("findBuildForImage: no recency window (an old build is still found)", () => {
+    for (let i = 0; i < 320; i++) insertBuild({ head: c2, keys: [], images: [`other/x:${i}`] });
+    assert.strictEqual(jira.findBuildForImage(`${REG}:1.0`).build_number, b1);
   });
 
   await test("disabled: no API call, but the deployed commit is still recorded", async () => {
@@ -149,6 +172,25 @@ const sent = () =>
     const [d] = sent();
     assert.strictEqual(d.state, "failed");
     assert.strictEqual(lastState("stage", "api"), c2);
+  });
+
+  await test("a Jira outage doesn't lose the range: the next deploy covers it again", async () => {
+    await jira.reportComposeDeploy({ env: "uat", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
+    assert.strictEqual(lastState("uat", "api"), c1);
+    jiraDown = true;
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      assert.strictEqual(await jira.reportComposeDeploy({ env: "uat", container: "api", imageRef: `${REG}:1.1`, oldTag: "1.0", success: true }), null);
+    } finally {
+      console.error = origErr;
+      jiraDown = false;
+    }
+    assert.strictEqual(lastState("uat", "api"), c1, "not moved while the report failed");
+    calls = [];
+    await jira.reportComposeDeploy({ env: "uat", container: "api", imageRef: `${REG}:1.2`, oldTag: "1.1", success: true });
+    assert.deepStrictEqual(sent()[0].issueKeys.slice().sort(), ["SI-2", "SI-3"]);
+    assert.strictEqual(lastState("uat", "api"), c3);
   });
 
   await test("an image no Dockyard build pushed is skipped", async () => {

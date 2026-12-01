@@ -3,11 +3,10 @@ import { CheckCircle2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/native-select';
-import { useEnvKeys } from '@/lib/queries';
 import { fetchJiraSettings, testJiraSettings, updateJiraSettings } from '@/lib/api';
 import { Card, Field, LoadError, LoadingList, SaveBar, SectionHeader, SwitchField, useConfigDraft } from '@/features/settings/ui';
 
-// Server shape: { enabled, site, clientId, hasSecret, dockyardUrl, projectKeys[], envTypes{} }.
+// Server shape: { enabled, site, clientId, hasSecret, dockyardUrl, projectKeys[], envTypes{}, envTypeGuesses{} }.
 // The secret is write-only: blank means "keep the saved one".
 const fromServer = (d) => ({
   enabled: !!d?.enabled,
@@ -18,21 +17,20 @@ const fromServer = (d) => ({
   dockyardUrl: d?.dockyardUrl || '',
   projectKeys: (d?.projectKeys || []).join(', '),
   envTypes: d?.envTypes || {},
+  envTypeGuesses: d?.envTypeGuesses || {},
 });
+const toServer = ({ hasSecret, clientSecret, envTypeGuesses, ...rest }) => ({ ...rest, ...(clientSecret ? { clientSecret } : {}) });
 
 export const ENV_TYPES = ['production', 'staging', 'testing', 'development', 'unmapped'];
 
-// Mirrors the server's guess (services/jira.js environmentType) for the "Auto" label.
-export function guessEnvType(envKey) {
-  const k = String(envKey).toLowerCase();
-  const has = (words) => new RegExp(`(^|[^a-z])(${words})([^a-z]|$)`).test(k);
-  if (has('stg|stage|staging|preprod|pre-prod|uat')) return 'staging';
-  if (has('prod|production|live')) return 'production';
-  if (has('test|testing|qa')) return 'testing';
-  if (has('dev|develop|development')) return 'development';
-  return 'unmapped';
+// Sets or clears (type '') one override; keys stay sorted like the server's, so
+// changing a type and changing it back doesn't leave the form "unsaved".
+export function setEnvType(envTypes, env, type) {
+  const next = { ...envTypes };
+  if (type) next[env] = type;
+  else delete next[env];
+  return Object.fromEntries(Object.entries(next).sort(([x], [y]) => x.localeCompare(y)));
 }
-const toServer = ({ hasSecret, clientSecret, ...rest }) => ({ ...rest, ...(clientSecret ? { clientSecret } : {}) });
 
 function isDockyardUrl(url) {
   try {
@@ -61,7 +59,6 @@ export function enableError(d) {
 }
 
 export default function JiraSection() {
-  const envKeys = useEnvKeys({ includeDisabled: true });
   const { q, draft, setDraft, dirty, save, saving } = useConfigDraft('jira', {
     label: 'Jira settings', fromServer, toServer, fetchFn: fetchJiraSettings, updateFn: updateJiraSettings,
   });
@@ -127,25 +124,20 @@ export default function JiraSection() {
               )}
             </div>
           </Card>
-          {envKeys.length > 0 && (
+          {Object.keys(draft.envTypeGuesses).length > 0 && (
             <Card>
               <h3 className="mb-1 text-sm font-semibold">Environment types</h3>
               <p className="mb-3 text-xs text-muted-foreground">How each environment appears in Jira. Auto guesses from the name.</p>
               <ul className="grid gap-3 sm:grid-cols-2">
-                {envKeys.map((env) => (
+                {Object.keys(draft.envTypeGuesses).sort().map((env) => (
                   <li key={env}>
                     <Field label={env} htmlFor={`jira-env-${env}`}>
                       <NativeSelect
                         id={`jira-env-${env}`}
                         value={draft.envTypes[env] || ''}
-                        onChange={(e) => setDraft((d) => {
-                          const next = { ...d.envTypes };
-                          if (e.target.value) next[env] = e.target.value;
-                          else delete next[env];
-                          return { ...d, envTypes: next };
-                        })}
+                        onChange={(e) => setDraft((d) => ({ ...d, envTypes: setEnvType(d.envTypes, env, e.target.value) }))}
                       >
-                        <option value="">Auto ({guessEnvType(env)})</option>
+                        <option value="">Auto ({draft.envTypeGuesses[env]})</option>
                         {ENV_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
                       </NativeSelect>
                     </Field>

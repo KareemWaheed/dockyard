@@ -5,7 +5,11 @@
 // pipeline and failures are only logged.
 const db = require("../db");
 const { encrypt, decryptField } = require("../encryption");
-const { getAncestorHashes, getCommitSubjectsExcluding } = require("./git");
+const {
+  getAncestorHashes,
+  getCommitSubjectsExcluding,
+  getCommitSubjectsExcludingAsync,
+} = require("./git");
 
 const CONFIG_KEY = "jira";
 const TOKEN_URL = "https://api.atlassian.com/oauth/token";
@@ -60,10 +64,11 @@ const ENV_TYPES = ["unmapped", "development", "testing", "staging", "production"
 // { envKey: jiraEnvironmentType } overrides; invalid entries are dropped.
 function normalizeEnvTypes(map) {
   if (!map || typeof map !== "object" || Array.isArray(map)) return {};
+  // Sorted, so the stored config (and the UI's dirty check) doesn't depend on edit order.
   return Object.fromEntries(
-    Object.entries(map).filter(
-      ([env, type]) => /^[A-Za-z0-9_.-]{1,64}$/.test(env) && ENV_TYPES.includes(type)
-    )
+    Object.entries(map)
+      .filter(([env, type]) => /^[A-Za-z0-9_.-]{1,200}$/.test(env) && ENV_TYPES.includes(type))
+      .sort(([a], [b]) => a.localeCompare(b))
   );
 }
 
@@ -72,11 +77,23 @@ function normalizeEnvTypes(map) {
 function environmentType(envKey, overrides = {}) {
   if (overrides[envKey]) return overrides[envKey];
   const k = String(envKey).toLowerCase();
-  if (/(^|[^a-z])(stg|stage|staging|preprod|pre-prod|uat)([^a-z]|$)/.test(k)) return "staging";
+  // "non-prod" and "pre-production" are checked here, before "prod" can match them.
+  if (/(^|[^a-z])(stg|stage|staging|uat|(pre|non)-?prod(uction)?)([^a-z]|$)/.test(k)) return "staging";
   if (/(^|[^a-z])(prod|production|live)([^a-z]|$)/.test(k)) return "production";
   if (/(^|[^a-z])(test|testing|qa)([^a-z]|$)/.test(k)) return "testing";
   if (/(^|[^a-z])(dev|develop|development)([^a-z]|$)/.test(k)) return "development";
   return "unmapped";
+}
+
+// The guessed Jira type of every env Dockyard deploys to (servers and CapRover
+// targets), so the settings UI shows the server's guess instead of copying it.
+function envTypeGuesses() {
+  const keys = db
+    .prepare("SELECT env_key FROM servers UNION SELECT env_key FROM caprover_targets")
+    .all()
+    .map((r) => r.env_key)
+    .filter(Boolean);
+  return Object.fromEntries(keys.map((k) => [k, environmentType(k)]));
 }
 
 // Public view: never includes the secret.
@@ -481,20 +498,31 @@ function reportBuildRun(runId) {
 function normalizeImageRef(ref) {
   return String(ref || "")
     .trim()
-    .replace(/^docker\.io\//, "")
+    .replace(/^(docker\.io|index\.docker\.io|registry-1\.docker\.io)\//, "")
     .replace(/^library\//, "");
 }
 
+// The tag of an image ref: "reg:5000/app" → "latest", "app:1.2" → "1.2".
+function imageTag(ref) {
+  const r = normalizeImageRef(ref);
+  if (r.includes("@")) return r.slice(r.indexOf("@") + 1, r.indexOf("@") + 20);
+  const colon = r.lastIndexOf(":");
+  return colon > r.lastIndexOf("/") ? r.slice(colon + 1) : "latest";
+}
+
+const escapeLike = (s) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
+
 // The latest successful build that pushed exactly this image ref. "Latest"
 // matters for mutable tags (e.g. one rebuilt and re-pushed for every release).
+// The SQL narrows by tag; the exact (normalized) match is checked here.
 function findBuildForImage(imageRef) {
   const want = normalizeImageRef(imageRef);
   if (!want) return null;
   const rows = db
     .prepare(
-      "SELECT id, project, build_number, branch, commits_json, issue_keys_json, pushed_images_json FROM build_runs WHERE type = 'build' AND status = 'success' AND pushed_images_json IS NOT NULL ORDER BY id DESC LIMIT 300"
+      "SELECT id, project, build_number, branch, commits_json, issue_keys_json, pushed_images_json FROM build_runs WHERE type = 'build' AND status = 'success' AND pushed_images_json LIKE ? ESCAPE '\\' ORDER BY id DESC"
     )
-    .all();
+    .all(`%${escapeLike(`:${imageTag(want)}"`)}%`);
   return (
     rows.find((r) =>
       parseJson(r.pushed_images_json, []).some((img) => normalizeImageRef(img) === want)
@@ -505,7 +533,8 @@ function findBuildForImage(imageRef) {
 // Keys a deployment covers: the build's own keys plus every commit in the
 // deployed commit that wasn't in the commit last deployed to the same
 // env/container. So deploying build #12 to prod after #9 also covers #10–#11.
-function deploymentIssueKeys(build, env, container) {
+// Async: git runs off the event loop.
+async function deploymentIssueKeys(build, env, container) {
   const commits = parseJson(build.commits_json, []);
   const head = commits[0]?.hash;
   const own = parseJson(build.issue_keys_json, null);
@@ -515,7 +544,7 @@ function deploymentIssueKeys(build, env, container) {
     .get(env, container);
   if (head && last?.commit_hash && last.project === build.project && last.commit_hash !== head) {
     texts.push(
-      ...(getCommitSubjectsExcluding(build.project, head, [last.commit_hash], MAX_RANGE_COMMITS) || [])
+      ...((await getCommitSubjectsExcludingAsync(build.project, head, [last.commit_hash], MAX_RANGE_COMMITS)) || [])
     );
   }
   return extractIssueKeys(texts, getPublicConfig().projectKeys).slice(0, MAX_KEYS);
@@ -529,7 +558,7 @@ function recordDeployedCommit(env, container, build) {
   ).run(env, container, build.project, head);
 }
 
-function deploymentPayload({ build, env, tag, oldTag, container, state, url, dockyardUrl, sequence, keys, envTypes }) {
+function deploymentPayload({ build, env, tag, oldTag, container, state, url, dockyardUrl, sequence, lastUpdated, keys, envTypes }) {
   const project = getProject(build.project);
   const name = project?.name || build.project;
   return {
@@ -540,7 +569,7 @@ function deploymentPayload({ build, env, tag, oldTag, container, state, url, doc
     displayName: clip(`${name} #${build.build_number} → ${env}`),
     url,
     description: clip(`${container}: ${oldTag && oldTag !== tag ? `${oldTag} → ` : ""}${tag}`),
-    lastUpdated: new Date().toISOString(),
+    lastUpdated,
     label: clip(tag),
     state,
     pipeline: {
@@ -552,23 +581,34 @@ function deploymentPayload({ build, env, tag, oldTag, container, state, url, doc
   };
 }
 
-// Shared tail: record a successful deploy, then report it. Never throws.
+// Shared tail. While Jira is off, a successful deploy just records its commit.
+// While on, the commit is recorded only once Jira accepted the report, so a
+// Jira outage doesn't lose that range: the next deploy covers it again.
+// Order and timestamp are captured up front so a slow report can't outrank a
+// later one. Never throws; resolves to the API result or null.
 function sendDeployment({ creds, build, env, container, tag, oldTag, state, url, success }) {
-  // Keys first: they're measured from the previously deployed commit.
-  const keys = creds ? deploymentIssueKeys(build, env, container) : [];
-  if (success) recordDeployedCommit(env, container, build);
-  if (!creds || !keys.length) return Promise.resolve(null);
-  const payload = deploymentPayload({
-    build, env, tag, oldTag, container, state, url,
-    dockyardUrl: creds.dockyardUrl,
-    sequence: nextSequence(),
-    keys,
-    envTypes: getPublicConfig().envTypes,
-  });
+  if (!creds) {
+    if (success) recordDeployedCommit(env, container, build);
+    return Promise.resolve(null);
+  }
+  const sequence = nextSequence();
+  const lastUpdated = new Date().toISOString();
+  const envTypes = getPublicConfig().envTypes;
   const label = `Deploy of ${build.project} #${build.build_number} to ${env}/${container} (${state})`;
-  return submit(creds, "deployments", [payload])
-    .then((result) => {
+  return deploymentIssueKeys(build, env, container)
+    .then(async (keys) => {
+      if (!keys.length) {
+        if (success) recordDeployedCommit(env, container, build);
+        return null;
+      }
+      const payload = deploymentPayload({
+        build, env, tag, oldTag, container, state, url,
+        dockyardUrl: creds.dockyardUrl, sequence, lastUpdated, keys, envTypes,
+      });
+      const result = await submit(creds, "deployments", [payload]);
       logResult(label, result);
+      if (success && !(result?.rejectedDeployments || []).length)
+        recordDeployedCommit(env, container, build);
       return result;
     })
     .catch((err) => {
@@ -578,22 +618,19 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
 }
 
 // A compose deploy (update-tag / pull-recreate) of `imageRef` to env/container.
-// The deployed commit is recorded even while Jira is off, so the first report
-// after enabling still covers the right range. Never throws.
+// Only a successful deploy moves the recorded commit: after a failed one the
+// old version may still be running. Never throws.
 function reportComposeDeploy({ env, container, imageRef, oldTag, success }) {
   try {
     const build = findBuildForImage(imageRef);
     if (!build) return Promise.resolve(null); // not built by Dockyard
-    // Only a successful deploy moves the recorded commit: after a failed one the
-    // old version may still be running.
     const creds = activeCredentials();
-    const tag = normalizeImageRef(imageRef).split(":").pop();
     return sendDeployment({
       creds,
       build,
       env,
       container,
-      tag,
+      tag: imageTag(imageRef),
       oldTag,
       state: success ? "successful" : "failed",
       url: creds
@@ -631,7 +668,7 @@ function reportCapRoverDeployRun(runId) {
       build,
       env: args.env,
       container: `caprover/${args.app}`,
-      tag: normalizeImageRef(args.image || "").split(":").pop() || `#${build.build_number}`,
+      tag: args.image ? imageTag(args.image) : `#${build.build_number}`,
       oldTag: null,
       state,
       url: creds
@@ -672,10 +709,10 @@ module.exports = {
   buildPayload,
   reportBuildRun,
   environmentType,
+  envTypeGuesses,
   findBuildForImage,
   deploymentIssueKeys,
   reportComposeDeploy,
   reportCapRoverDeployRun,
-  isActive: () => !!activeCredentials(),
   resetCaches,
 };

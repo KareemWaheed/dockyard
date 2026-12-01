@@ -1,4 +1,4 @@
-const { execFileSync, spawn } = require('child_process');
+const { execFile, execFileSync, spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
@@ -138,6 +138,26 @@ function getCommitSubjectsExcluding(projectKey, head, excludes, max = 500) {
   }
 }
 
+// Async getCommitSubjectsExcluding, for paths that run off the request (deploy
+// reporting) and mustn't block the event loop. Resolves to null on any error.
+function getCommitSubjectsExcludingAsync(projectKey, head, excludes, max = 500) {
+  if (!HASH_RE.test(head) || !excludes.length || !excludes.every((h) => HASH_RE.test(h))) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let cwd;
+    try {
+      cwd = repoDir(projectKey);
+    } catch {
+      return resolve(null);
+    }
+    execFile(
+      'git',
+      ['log', `--max-count=${max}`, '--pretty=format:%s', head, '--not', ...excludes],
+      { cwd, env: GIT_ENV, timeout: 15_000, maxBuffer: 16 * 1024 * 1024 },
+      (err, stdout) => resolve(err ? null : stdout ? String(stdout).split('\n') : [])
+    );
+  });
+}
+
 function getRemoteUrl(projectKey) {
   const dir = repoDir(projectKey);
   if (!fs.existsSync(dir)) return null;
@@ -201,6 +221,7 @@ module.exports = {
   getRecentCommits,
   getAncestorHashes,
   getCommitSubjectsExcluding,
+  getCommitSubjectsExcludingAsync,
   getRemoteUrl,
   setRemoteUrl,
   spawnBuild,
