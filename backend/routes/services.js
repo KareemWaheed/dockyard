@@ -18,6 +18,9 @@ router.param('env', rejectDisabledEnv);
 // short, so a hung mount or dockerd cannot hold the host's router lock for long (the stack's own
 // files use the default).
 const READ_UNDER_LOCK_MS = 30 * 1000;
+// The whole scan of other stacks' files: reads not started by then are skipped (and noted), so
+// many slow files cannot hold the router lock for minutes in waves of 30s reads.
+const OTHER_STACKS_BUDGET_MS = 60 * 1000;
 
 // Why a remote read failed, for a note or an error: never the command's stdout, which is the
 // file's content when stderr is empty. readOptionalFile's own errors (exit 4, 5) carry no output.
@@ -144,7 +147,7 @@ function requestDigest(server, stack, def) {
 function envModeReason(mode, readable, notWritable, other) {
   const m = parseInt(mode, 8);
   if (m & 0o077) return readable;
-  if ((m & 0o600) !== 0o600) return notWritable;
+  if ((m & 0o200) === 0) return notWritable;
   return other;
 }
 
@@ -249,6 +252,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
         if (content !== null) siblings.push({ path: file, content });
       }
       let routerNote = null;
+      let others = []; // other stacks' files read for the router check: { path, content }
       if (def.traefik) {
         await refuseRouterOnHost(conn, def.name);
         // Other stacks' files only add to the container check above: one the server refuses to
@@ -256,13 +260,24 @@ router.post('/:env/:stackIdx', async (req, res) => {
         // be parsed is skipped and named in the note, so it cannot block every routed Add Service
         // on the host. Each read gets 30s (READ_UNDER_LOCK_MS).
         const files = otherStackFiles(server, stack, siblings.map((s) => s.path).concat(unreadable.map((u) => u.path)));
-        const read = await Promise.all(files.map((file) => readOptionalFile({ exec, readFile }, conn, file, { timeoutMs: READ_UNDER_LOCK_MS })
-          .then((content) => ({ path: file, content }), (err) => {
-            if (!refused(err)) throw new Error(`Cannot read ${file} to check Traefik router ${def.name}, so nothing was written: ${readFailure(err)}`);
-            unreadable.push({ path: file, reason: readFailure(err) });
-            return null;
-          })));
-        const { skipped } = refuseRouterInOtherStacks(read.filter((f) => f && f.content !== null), def.name);
+        // At most 8 reads at once (the connection's channel limit); none is started after the budget.
+        const deadline = Date.now() + OTHER_STACKS_BUDGET_MS;
+        const read = [];
+        const queue = [...files];
+        const worker = async () => {
+          for (let file = queue.shift(); file !== undefined; file = queue.shift()) {
+            if (Date.now() > deadline) { unreadable.push({ path: file, reason: 'not read: the time for the router check ran out' }); continue; }
+            try {
+              read.push({ path: file, content: await readOptionalFile({ exec, readFile }, conn, file, { timeoutMs: READ_UNDER_LOCK_MS }) });
+            } catch (err) {
+              if (!refused(err)) throw new Error(`Cannot read ${file} to check Traefik router ${def.name}, so nothing was written: ${readFailure(err)}`);
+              unreadable.push({ path: file, reason: readFailure(err) });
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(8, files.length) }, worker));
+        others = read.filter((f) => f.content !== null);
+        const { skipped } = refuseRouterInOtherStacks(others, def.name);
         const notes = [];
         if (unreadable.length) notes.push(`Could not read ${unreadable.map((u) => `${u.path} (${u.reason.replace(/\s+/g, ' ').trim().slice(0, 120)})`).join(', ')}`);
         if (skipped.length) notes.push(`could not parse ${skipped.map((s) => `${s.path} (${s.reason})`).join(', ')}`);
@@ -270,7 +285,7 @@ router.post('/:env/:stackIdx', async (req, res) => {
         if (count) routerNote = `${notes.join('; ')}, so Traefik router ${def.name} was not checked there; check by hand that no service in ${count > 1 ? 'them' : 'it'} declares it.`;
       }
       const planned = planAddService(composeContent, envContent, def, { composeDir, siblings, envBlocked });
-      return { composeContent, envContent, siblings, snapshot: snapshotOf(composeContent, envContent, siblings, envBlocked), ...planned, note: [planned.note, routerNote].filter(Boolean).join(' ') || null };
+      return { composeContent, envContent, siblings, others, snapshot: snapshotOf(composeContent, envContent, siblings, envBlocked), ...planned, note: [planned.note, routerNote].filter(Boolean).join(' ') || null };
     };
     // An existing .env that gets a secret is made private (600) first; a new one is created 600.
     const tightens = (p) => p.env !== null && p.envContent !== null && p.envLines.some((l) => l.secret && !l.reused);
@@ -300,6 +315,15 @@ router.post('/:env/:stackIdx', async (req, res) => {
         if (now !== s.content) {
           throw Object.assign(new Error(`${s.path}, which shares this stack's .env, changed while Add Service was running; nothing was written. Try again`), { status: 409 });
         }
+      }
+      // Other stacks' files fed the router check: one edited on the server meanwhile could have
+      // started declaring this router. Re-read in parallel (8 at a time), each with the short limit.
+      const changedOther = (await Promise.all((p.others || []).map(async (o) => {
+        const now = await readOptionalFile({ exec, readFile }, conn, o.path, { timeoutMs: READ_UNDER_LOCK_MS }).catch(() => undefined);
+        return now === o.content ? null : o.path;
+      }))).find(Boolean);
+      if (changedOther) {
+        throw Object.assign(new Error(`${changedOther} changed while Add Service was running, so the Traefik router check may be stale; nothing was written. Try again`), { status: 409 });
       }
       // Only now, with the write about to happen, is the .env made 600.
       const changedMode = tightens(p) ? await privateEnvMode(conn, envPath, true) : null;

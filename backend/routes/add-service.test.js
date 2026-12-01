@@ -606,6 +606,38 @@ server.listen(0, async () => {
     assert.strictEqual(res.status, 200);
     assert.ok(!calls.ops.some((o) => o.includes(THIRD)), 'other stacks not read');
 
+    // another stack's file edited on the server between the router check and the write: 409, nothing written
+    let thirdReads = 0;
+    calls.beforeProbe = (p) => { if (p === THIRD && ++thirdReads === 2) files[THIRD] = 'services:\n  late:\n    image: l:1\n    labels: ["traefik.http.routers.lateadd.rule=Host(`l.example.com`)"]\n'; };
+    calls.ops.length = 0;
+    res = await post(port, { ...routed, name: 'lateadd' });
+    calls.beforeProbe = undefined;
+    assert.strictEqual(res.status, 409);
+    assert.match((await res.json()).error, /\/srv\/third\/docker-compose\.yml changed while Add Service was running, so the Traefik router check may be stale; nothing was written/);
+    assert.ok(!calls.ops.some((o) => o.startsWith('write ')), 'no write');
+    files[THIRD] = 'services:\n  t:\n    image: t:1\n';
+
+    // the whole scan of other stacks has a time budget: reads not started by then are skipped and noted
+    const extra = [];
+    for (let i = 0; i < 10; i++) {
+      const f = `/srv/many${i}/docker-compose.yml`;
+      extra.push(db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, ?, ?)").run(sid, `Many${i}`, f).lastInsertRowid);
+      files[f] = 'services:\n  m:\n    image: m:1\n';
+    }
+    const realNow = Date.now;
+    let skew = 0;
+    calls.beforeProbe = (p) => { if (p.startsWith('/srv/many')) skew = 61 * 1000; }; // the first reads "take" past the budget
+    Date.now = () => realNow() + skew;
+    try {
+      res = await post(port, { ...routed, name: 'budget', dryRun: true });
+    } finally {
+      Date.now = realNow;
+      calls.beforeProbe = undefined;
+    }
+    assert.strictEqual(res.status, 200);
+    assert.match((await res.json()).preview.note, /\/srv\/many\d\/docker-compose\.yml \(not read: the time for the router check ran out\)/);
+    for (const id of extra) db.prepare('DELETE FROM compose_stacks WHERE id = ?').run(id);
+
     // two stacks in different directories create the same Traefik router at once: the host-wide
     // check and the deploy run under one per-host lock, so the second sees the first's container
     const OTHER = '/srv/other/docker-compose.yml';

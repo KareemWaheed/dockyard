@@ -242,6 +242,19 @@ function fakeConn({ stdout = [], stderr = [], code = 0 }) {
         assert.notStrictEqual(out.status, 0);
         assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n", 'restored');
         assert.deepStrictEqual(tmpLeft(), []);
+        // a closed stderr (the channel is gone): the error message raises SIGPIPE, yet the restore has
+        // already run, so the previous content is back and the command fails
+        {
+          const { spawn } = require('child_process');
+          const failingCopyPipe = 'cat() { if [ "$1" = "$tmp" ]; then printf HALF; return 1; fi; command cat "$@"; }; ';
+          const child = spawn('sh', ['-c', `${failingCopyPipe}${writeFileCommand(`${dir}/.env`, Buffer.byteLength('PIPE=1\n'))}`], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+          child.stderr.destroy(); // nobody reads stderr any more
+          child.stdin.end('PIPE=1\n');
+          const code = await new Promise((resolve) => child.on('close', (c, sig) => resolve(c ?? sig)));
+          assert.notStrictEqual(code, 0, 'fails');
+          assert.strictEqual(fs.readFileSync(`${dir}/.env`, 'utf8'), "NEW='x y'\n", 'restored despite the closed stderr');
+          assert.deepStrictEqual(tmpLeft(), [], 'no temp file left');
+        }
         // a closed stderr (SIGPIPE) cannot stop the restore: it runs before the message, and PIPE is trapped
         // INTERNALS.md shows the command one step per line: it must be exactly what is sent
         const docText = fs.readFileSync(pathMod.join(__dirname, '..', '..', 'INTERNALS.md'), 'utf8').replace(/\r\n/g, '\n');
