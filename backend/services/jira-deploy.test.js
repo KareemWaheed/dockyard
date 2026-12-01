@@ -56,11 +56,12 @@ const lastState = (env, container) =>
 let calls = [];
 let jiraDown = false;
 let jiraRejects = false;
+let tokenStatus = 0; // non-zero: the token endpoint answers with this status
 const delays = []; // per bulk call, ms to wait before answering (consumed in order)
 global.fetch = async (url, init = {}) => {
   calls.push({ url, init });
   const reply = (status, body) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
-  if (url.endsWith("/oauth/token")) return reply(200, { access_token: "tok", expires_in: 900 });
+  if (url.endsWith("/oauth/token")) return tokenStatus ? reply(tokenStatus, { error: "invalid_grant" }) : reply(200, { access_token: "tok", expires_in: 900 });
   if (url.endsWith("/_edge/tenant_info")) return reply(200, { cloudId: "cloud-1" });
   if (url.includes("/deployments/0.1/cloud/cloud-1/bulk")) {
     if (jiraDown) return reply(jiraDown === true ? 503 : jiraDown, { message: "maintenance" });
@@ -223,6 +224,11 @@ const sent = () =>
       jiraDown = 403; // missing permission: fixable, so the range is kept
       await jira.reportComposeDeploy({ env: "fourxx", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
       assert.strictEqual(lastState("fourxx", "api"), undefined);
+      tokenStatus = 400; // bad credentials, not a refused payload: range kept
+      jira.resetCaches();
+      await jira.reportComposeDeploy({ env: "fourxx", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
+      assert.strictEqual(lastState("fourxx", "api"), undefined);
+      tokenStatus = 0;
       jiraDown = 400;
       await jira.reportComposeDeploy({ env: "fourxx", container: "api", imageRef: `${REG}:1.0`, oldTag: null, success: true });
       assert.strictEqual(lastState("fourxx", "api"), c1);

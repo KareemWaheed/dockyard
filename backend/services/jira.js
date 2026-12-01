@@ -645,7 +645,8 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
       return result;
     } catch (err) {
       console.error(`[JIRA] ${label} not reported: ${err.message}`);
-      const permanent = err.status === 400 || err.status === 422; // the payload itself was refused
+      // The Deployments API refused the payload itself (not the token/site lookup).
+      const permanent = err.fromApi && (err.status === 400 || err.status === 422);
       if (success && permanent) recordDeployedCommit(env, container, build);
       return null;
     }
