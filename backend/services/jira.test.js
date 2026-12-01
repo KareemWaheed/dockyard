@@ -73,7 +73,10 @@ function installFetch() {
     calls.push({ url, init });
     if (fetchMode === "down") throw new Error("network down");
     const reply = (status, body) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
-    if (url === "https://api.atlassian.com/oauth/token") return reply(200, { access_token: `tok${calls.length}`, expires_in: 900 });
+    if (url === "https://api.atlassian.com/oauth/token") {
+      if (fetchMode === "bad-credentials") return reply(401, { error: "access_denied" });
+      return reply(200, { access_token: `tok${calls.length}`, expires_in: 900 });
+    }
     if (url.endsWith("/_edge/tenant_info")) return reply(200, { cloudId: "cloud-1" });
     if (url.includes("/builds/0.1/cloud/cloud-1/bulk")) {
       if (fetchMode === "expired-once") {
@@ -96,6 +99,20 @@ function installFetch() {
     assert.deepStrictEqual(jira.extractIssueKeys([null, "", "SI-0 not valid"]), []);
   });
 
+  await test("extractIssueKeys: keys next to underscores still match", () => {
+    assert.deepStrictEqual(
+      jira.extractIssueKeys(["SI-12_fix", "fix_SI-13", "ABC_SI-14", "SI-15a", "SI-123456789012"]),
+      ["SI-12", "SI-13", "SI-14", "SI-15"]
+    );
+  });
+
+  await test("storeBuildIssueKeys: does no git work while Jira is not configured", () => {
+    const id = insertRun({ branch: "fix/SI-1", head: c2 });
+    assert.strictEqual(jira.storeBuildIssueKeys(id), null);
+    assert.strictEqual(db.prepare("SELECT issue_keys_json FROM build_runs WHERE id = ?").get(id).issue_keys_json, null);
+    db.prepare("DELETE FROM build_runs WHERE id = ?").run(id);
+  });
+
   await test("saveConfig: validates, encrypts the secret, never exposes it", () => {
     assert.ok(jira.saveConfig({ site: "evil.com" }).error);
     assert.ok(jira.saveConfig({ enabled: true, site: "x.atlassian.net" }).error);
@@ -115,24 +132,52 @@ function installFetch() {
     const raw2 = JSON.parse(db.prepare("SELECT value_json FROM app_config WHERE key = 'jira'").get().value_json);
     assert.strictEqual(raw2.clientSecret, raw.clientSecret);
     assert.strictEqual(jira.getPublicConfig().clientId, "cid2");
+    // A whitespace-only secret is "blank" too, and a non-boolean `enabled` is ignored.
+    jira.saveConfig({ clientSecret: "   ", enabled: "false" });
+    const raw3 = JSON.parse(db.prepare("SELECT value_json FROM app_config WHERE key = 'jira'").get().value_json);
+    assert.strictEqual(raw3.clientSecret, raw.clientSecret);
+    assert.strictEqual(raw3.enabled, true);
   });
+
+  // Inserts a running build, computes its keys, then sets its final status.
+  const build = (branch, head, subjects, status = "success") => {
+    const id = insertRun({ branch, head });
+    db.prepare("UPDATE build_runs SET commits_json = ? WHERE id = ?").run(
+      JSON.stringify(subjects.map((s, i) => ({ hash: i === 0 ? head : "0".repeat(40), subject: s }))), id
+    );
+    const keys = jira.storeBuildIssueKeys(id);
+    db.prepare("UPDATE build_runs SET status = ? WHERE id = ?").run(status, id);
+    return keys;
+  };
 
   await test("computeBuildIssueKeys: first build falls back to its recent commits", () => {
-    const id = insertRun({ branch: "dev", head: c2 });
-    db.prepare("UPDATE build_runs SET commits_json = ? WHERE id = ?").run(
-      JSON.stringify([{ hash: c2, subject: "SI-1 first change" }, { hash: c1, subject: "init" }]), id
-    );
-    assert.deepStrictEqual(jira.storeBuildIssueKeys(id), ["SI-1"]);
+    assert.deepStrictEqual(build("dev", c2, ["SI-1 first change", "init"]), ["SI-1"]);
   });
 
-  await test("computeBuildIssueKeys: covers every commit since the last built ancestor", () => {
-    const id = insertRun({ branch: "rc/SI-77-release", head: c4 });
-    assert.deepStrictEqual(jira.storeBuildIssueKeys(id), ["SI-77", "DNWL-5", "SI-2"]);
+  await test("computeBuildIssueKeys: a failed build is never the baseline", () => {
+    // Fails at c3 (covers SI-2), so the next success must still cover SI-2.
+    assert.deepStrictEqual(build("dev", c3, ["SI-2 second change"], "failed"), ["SI-2"]);
+  });
+
+  await test("computeBuildIssueKeys: covers every commit since the last successfully built ancestor", () => {
+    assert.deepStrictEqual(build("rc/SI-77-release", c4, ["x"]), ["SI-77", "DNWL-5", "SI-2"]);
   });
 
   await test("computeBuildIssueKeys: a rebuild of the same commit keeps that build's keys", () => {
-    const id = insertRun({ branch: "dev", head: c4 });
-    assert.deepStrictEqual(jira.storeBuildIssueKeys(id), ["SI-77", "DNWL-5", "SI-2"]);
+    assert.deepStrictEqual(build("dev", c4, ["x"]), ["SI-77", "DNWL-5", "SI-2"]);
+  });
+
+  await test("computeBuildIssueKeys: picks the closest built ancestor, not the newest build", () => {
+    build("hotfix", c2, ["x"]); // newest build, but of an older commit
+    const c5 = commit("SI-5 next change");
+    assert.deepStrictEqual(build("dev", c5, ["x"]), ["SI-5"]);
+  });
+
+  await test("computeBuildIssueKeys: same-commit rebuild of a pre-feature build falls back to commits", () => {
+    const c6 = commit("SI-6 more");
+    const old = insertRun({ branch: "dev", head: c6, status: "success" }); // issue_keys_json NULL
+    assert.ok(old);
+    assert.deepStrictEqual(build("dev", c6, ["SI-6 more"]), ["SI-6"]);
   });
 
   await test("computeBuildIssueKeys: a non-ancestor previous build is skipped", () => {
@@ -151,7 +196,7 @@ function installFetch() {
 
   await test("reportBuildRun: sends a well-formed build with no credentials in URLs", async () => {
     calls = [];
-    jira._resetCaches();
+    jira.resetCaches();
     const id = insertRun({ branch: "dev", head: c4, status: "success", keys: ["SI-2", "DNWL-5"] });
     const result = await jira.reportBuildRun(id);
     assert.ok(result, "API result returned");
@@ -196,9 +241,35 @@ function installFetch() {
     assert.deepStrictEqual(calls.map((c) => c.url.includes("/bulk") ? "bulk" : "token"), ["bulk", "token", "bulk"]);
   });
 
+  await test("reportBuildRun: bad credentials (401 from the token endpoint) are not retried", async () => {
+    calls = [];
+    jira.resetCaches();
+    fetchMode = "bad-credentials";
+    const id = insertRun({ branch: "dev", head: c4, status: "success", keys: ["SI-2"] });
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      assert.strictEqual(await jira.reportBuildRun(id), null);
+    } finally {
+      console.error = origErr;
+      fetchMode = "ok";
+    }
+    assert.strictEqual(calls.filter((c) => c.url.includes("oauth/token")).length, 1);
+  });
+
+  await test("backup: the Jira secret is exported decrypted and re-encrypted on import", () => {
+    const { exportConfig, importConfig } = require("./backup");
+    const dump = exportConfig(db);
+    assert.strictEqual(dump.app_config.jira.clientSecret, "s3cret");
+    importConfig(db, dump);
+    const raw = JSON.parse(db.prepare("SELECT value_json FROM app_config WHERE key = 'jira'").get().value_json);
+    assert.ok(raw.clientSecret.startsWith("enc:v1:"));
+    assert.strictEqual(require("../encryption").decryptField(raw.clientSecret), "s3cret");
+  });
+
   await test("reportBuildRun: network failure resolves to null, never throws", async () => {
     fetchMode = "down";
-    jira._resetCaches();
+    jira.resetCaches();
     const id = insertRun({ branch: "dev", head: c4, status: "success", keys: ["SI-2"] });
     const origErr = console.error;
     console.error = () => {};

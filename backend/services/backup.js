@@ -16,6 +16,14 @@ function exportConfig(db) {
   for (const row of appConfigRows) {
     app_config[row.key] = JSON.parse(row.value_json);
   }
+  // Like every other secret, the Jira client secret leaves decrypted so the
+  // backup restores on an instance with a different ENCRYPTION_KEY.
+  if (app_config.jira?.clientSecret) {
+    app_config.jira = {
+      ...app_config.jira,
+      clientSecret: decryptField(app_config.jira.clientSecret),
+    };
+  }
 
   return {
     version: 1,
@@ -113,9 +121,17 @@ function importConfig(db, payload) {
     }
 
     for (const [key, value] of Object.entries(app_config || {})) {
+      let stored = value;
+      if (
+        key === "jira" &&
+        value?.clientSecret &&
+        !String(value.clientSecret).startsWith("enc:v1:")
+      ) {
+        stored = { ...value, clientSecret: encrypt(value.clientSecret) };
+      }
       db.prepare("INSERT INTO app_config (key, value_json) VALUES (?, ?)").run(
         key,
-        JSON.stringify(value)
+        JSON.stringify(stored)
       );
     }
 

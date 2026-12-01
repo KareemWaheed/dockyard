@@ -513,6 +513,7 @@ router.get("/export", (req, res) => {
 router.post("/import", (req, res) => {
   try {
     importConfig(db, req.body);
+    require("../services/jira").resetCaches(); // credentials may have changed
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: err.message });

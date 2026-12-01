@@ -5,7 +5,7 @@
 // pipeline and failures are only logged.
 const db = require("../db");
 const { encrypt, decryptField } = require("../encryption");
-const { isAncestor, getCommitSubjectsBetween } = require("./git");
+const { getAncestorHashes, getCommitSubjectsBetween } = require("./git");
 
 const CONFIG_KEY = "jira";
 const TOKEN_URL = "https://api.atlassian.com/oauth/token";
@@ -15,8 +15,9 @@ const BASELINE_LOOKBACK = 30; // previous builds checked for a built ancestor
 const MAX_RANGE_COMMITS = 500;
 const HTTP_TIMEOUT_MS = 15_000;
 
-// A Jira key: project key (2–10 chars, starts with a letter) + number.
-const KEY_RE = /\b([A-Z][A-Z0-9_]{1,9})-([1-9]\d{0,8})\b/g;
+// A Jira key: project key (2–10 chars, starts with a letter) + number. Bounded
+// by anything but a letter/digit, so `SI-12_fix` and `fix_SI-12` still match.
+const KEY_RE = /(?<![A-Za-z0-9])([A-Z][A-Z0-9]{1,9})-([1-9]\d{0,8})(?![0-9])/g;
 
 const STATE_BY_STATUS = {
   queued: "pending",
@@ -88,12 +89,14 @@ function saveConfig(body = {}) {
   const dockyardUrl = String(body.dockyardUrl ?? current.dockyardUrl ?? "")
     .trim()
     .replace(/\/+$/, "");
-  const enabled = !!(body.enabled ?? current.enabled);
+  const enabled =
+    typeof body.enabled === "boolean" ? body.enabled : !!current.enabled;
   const projectKeys = normalizeProjectKeys(
     body.projectKeys ?? current.projectKeys
   );
-  const clientSecret = body.clientSecret
-    ? encrypt(String(body.clientSecret).trim())
+  const newSecret = String(body.clientSecret ?? "").trim();
+  const clientSecret = newSecret
+    ? encrypt(newSecret)
     : current.clientSecret || null;
 
   if (site && !validateSite(site))
@@ -147,10 +150,11 @@ function parseJson(text, fallback) {
   }
 }
 
-// Keys a build covers: the branch name plus every commit since the most recent
-// earlier build of this project whose commit is an ancestor of this one (so a
+// Keys a build covers: the branch name plus every commit since the closest
+// ancestor commit that an earlier *successful* build of this project built (so a
 // fresh release branch still picks up everything since the last build it
-// descends from). Falls back to the run's recent commits.
+// descends from, and a failed build's tickets carry over to the next success).
+// Falls back to the run's recent commits.
 function computeBuildIssueKeys(runId) {
   const run = db
     .prepare(
@@ -164,29 +168,30 @@ function computeBuildIssueKeys(runId) {
   let subjects = null;
 
   if (head) {
-    const previous = db
+    // Built head commit → that build's stored keys (null for pre-feature builds).
+    const builtAt = new Map();
+    for (const prev of db
       .prepare(
-        "SELECT commits_json, issue_keys_json FROM build_runs WHERE project = ? AND type = 'build' AND id < ? AND commits_json IS NOT NULL ORDER BY id DESC LIMIT ?"
+        "SELECT commits_json, issue_keys_json FROM build_runs WHERE project = ? AND type = 'build' AND status = 'success' AND id < ? AND commits_json IS NOT NULL ORDER BY id DESC LIMIT ?"
       )
-      .all(run.project, run.id, BASELINE_LOOKBACK);
-    for (const prev of previous) {
-      const base = parseJson(prev.commits_json, [])[0]?.hash;
-      if (!base) continue;
-      if (base === head) {
-        // Rebuild of the same commit: it covers what that build covered.
-        subjects = [];
-        texts.push(...parseJson(prev.issue_keys_json, []));
-        break;
-      }
-      if (isAncestor(run.project, base, head)) {
-        subjects = getCommitSubjectsBetween(
-          run.project,
-          base,
-          head,
-          MAX_RANGE_COMMITS
-        );
-        if (subjects) break;
-      }
+      .all(run.project, run.id, BASELINE_LOOKBACK)) {
+      const hash = parseJson(prev.commits_json, [])[0]?.hash;
+      if (hash && !builtAt.has(hash))
+        builtAt.set(hash, parseJson(prev.issue_keys_json, null));
+    }
+    const ancestors = builtAt.size ? getAncestorHashes(run.project, head) : null;
+    const base = ancestors?.find((h) => builtAt.has(h));
+    if (base === head && Array.isArray(builtAt.get(head))) {
+      // Rebuild of a successfully built commit: it covers what that build covered.
+      subjects = [];
+      texts.push(...builtAt.get(head));
+    } else if (base && base !== head) {
+      subjects = getCommitSubjectsBetween(
+        run.project,
+        base,
+        head,
+        MAX_RANGE_COMMITS
+      );
     }
   }
   if (!subjects) subjects = commits.map((c) => c.subject);
@@ -196,7 +201,9 @@ function computeBuildIssueKeys(runId) {
   return extractIssueKeys(texts, projectKeys);
 }
 
+// Skipped while Jira reporting is off, so builds don't pay for the git work.
 function storeBuildIssueKeys(runId) {
+  if (!activeCredentials()) return null;
   const keys = computeBuildIssueKeys(runId);
   db.prepare("UPDATE build_runs SET issue_keys_json = ? WHERE id = ?").run(
     JSON.stringify(keys),
@@ -248,12 +255,15 @@ function buildPayload(run, { project, dockyardUrl, sequence, lastUpdated }) {
     lastUpdated,
     issueKeys: keys,
   };
-  if (commits[0]?.hash && repoUrl && repoUrl.length <= 255 && run.branch) {
-    const refUri = `${repoUrl}/-/tree/${encodeURIComponent(run.branch)}`;
+  const refUri = repoUrl && run.branch
+    ? `${repoUrl}/-/tree/${encodeURIComponent(run.branch)}`
+    : null;
+  // Jira caps these at 255 chars; a cut URL would be broken, so omit instead.
+  if (commits[0]?.hash && refUri && refUri.length <= 255 && run.branch.length <= 255) {
     payload.references = [
       {
         commit: { id: commits[0].hash, repositoryUri: repoUrl },
-        ref: { name: clip(run.branch), uri: clip(refUri) },
+        ref: { name: run.branch, uri: refUri },
       },
     ];
   }
@@ -286,6 +296,7 @@ async function fetchJson(url, init = {}) {
       }`
     );
     err.status = res.status;
+    err.fromApi = url.startsWith(API_BASE);
     throw err;
   }
   return body;
@@ -338,21 +349,23 @@ function activeCredentials() {
 async function submitBuilds(creds, builds) {
   const cloudId = await getCloudId(creds.site);
   const url = `${API_BASE}/builds/0.1/cloud/${cloudId}/bulk`;
-  const send = async () =>
+  const send = async (token) =>
     fetchJson(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${await getToken(creds)}`,
+        Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({ builds }),
     });
   try {
-    return await send();
+    return await send(await getToken(creds));
   } catch (err) {
-    if (err.status !== 401) throw err;
-    tokenCache = null; // revoked/rotated token: fetch a fresh one once
-    return send();
+    // Only a 401 from the Builds API means a stale token; a 401 from the token
+    // endpoint itself is bad credentials, and retrying won't help.
+    if (err.status !== 401 || !err.fromApi) throw err;
+    tokenCache = null;
+    return send(await getToken(creds));
   }
 }
 
@@ -385,7 +398,11 @@ function reportBuildRun(runId) {
   try {
     const creds = activeCredentials();
     if (!creds) return Promise.resolve(null);
-    const run = db.prepare("SELECT * FROM build_runs WHERE id = ?").get(runId);
+    const run = db
+      .prepare(
+        "SELECT project, build_number, type, status, branch, commits_json, issue_keys_json FROM build_runs WHERE id = ?"
+      )
+      .get(runId);
     if (!run || run.type !== "build") return Promise.resolve(null);
     if (!parseJson(run.issue_keys_json, []).length) return Promise.resolve(null);
     const payload = buildPayload(run, {
@@ -436,6 +453,5 @@ module.exports = {
   storeBuildIssueKeys,
   buildPayload,
   reportBuildRun,
-  // test hooks
-  _resetCaches: resetCaches,
+  resetCaches,
 };

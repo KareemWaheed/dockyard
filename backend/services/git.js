@@ -104,16 +104,19 @@ function getRecentCommits(projectKey, n = 3) {
 
 const HASH_RE = /^[0-9a-f]{7,40}$/;
 
-// True when `ancestor` is reachable from `descendant` (same commit counts).
-function isAncestor(projectKey, ancestor, descendant) {
-  if (!HASH_RE.test(ancestor) || !HASH_RE.test(descendant)) return false;
+// Hashes reachable from `head` (head first, then nearer ancestors before farther
+// ones), capped at `max`. One git call; null when it can't be read.
+function getAncestorHashes(projectKey, head, max = 5000) {
+  if (!HASH_RE.test(head)) return null;
   try {
-    execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
-      cwd: repoDir(projectKey), env: GIT_ENV, stdio: 'pipe', timeout: 10_000,
-    });
-    return true;
+    const out = execFileSync(
+      'git',
+      ['rev-list', '--topo-order', `--max-count=${max}`, head],
+      { cwd: repoDir(projectKey), env: GIT_ENV, stdio: 'pipe', timeout: 15_000, maxBuffer: 16 * 1024 * 1024 }
+    ).toString().trim();
+    return out ? out.split('\n') : [];
   } catch {
-    return false; // exit 1 = not an ancestor; anything else (unknown commit) = can't tell
+    return null;
   }
 }
 
@@ -194,7 +197,7 @@ module.exports = {
   listBranches,
   checkoutAndPull,
   getRecentCommits,
-  isAncestor,
+  getAncestorHashes,
   getCommitSubjectsBetween,
   getRemoteUrl,
   setRemoteUrl,
