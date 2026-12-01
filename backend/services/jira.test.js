@@ -127,7 +127,7 @@ function installFetch() {
     assert.strictEqual(saved.error, undefined);
     assert.deepStrictEqual(saved, {
       enabled: true, site: "smart.atlassian.net", clientId: "cid", hasSecret: true,
-      dockyardUrl: "https://dock.example.com", projectKeys: ["SI", "DNWL"],
+      dockyardUrl: "https://dock.example.com", projectKeys: ["SI", "DNWL"], envTypes: {},
     });
     const raw = JSON.parse(db.prepare("SELECT value_json FROM app_config WHERE key = 'jira'").get().value_json);
     assert.ok(raw.clientSecret.startsWith("enc:v1:"), "secret stored encrypted");

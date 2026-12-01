@@ -139,6 +139,18 @@ try {
 try {
   db.exec("ALTER TABLE build_runs ADD COLUMN issue_keys_json TEXT");
 } catch {}
+// Last commit successfully deployed per env/container, so a Jira deployment can
+// cover every commit since the previous deploy (not just the deployed build's).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS jira_deploy_state (
+    env         TEXT NOT NULL,
+    container   TEXT NOT NULL,
+    project     TEXT NOT NULL,
+    commit_hash TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (env, container)
+  );
+`);
 
 // CapRover deploy targets — one row per (project, env). app_token is encrypted.
 db.exec(`

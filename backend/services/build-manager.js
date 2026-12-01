@@ -112,6 +112,7 @@ function finishRun(runId, exitCode, { status: statusOverride } = {}) {
       `[BUILD] Build #${runRow.build_number} for ${runRow.project} finished — status: ${status}, exit: ${exitCode}`
     );
   if (runRow?.type === "build") jiraSafely("reportBuildRun", runId);
+  if (runRow?.type === "deploy") jiraSafely("reportCapRoverDeployRun", runId);
   emitter.emit(`run:${runId}:done`, { exitCode, status });
   if (runRow?.type === "build") _dequeueNext();
 }

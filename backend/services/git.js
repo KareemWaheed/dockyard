@@ -1,4 +1,4 @@
-const { execFileSync, spawn } = require('child_process');
+const { execFile, execFileSync, spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
@@ -138,6 +138,47 @@ function getCommitSubjectsExcluding(projectKey, head, excludes, max = 500) {
   }
 }
 
+// Async getCommitSubjectsExcluding, for paths that run off the request (deploy
+// reporting) and mustn't block the event loop. Resolves to null on any error.
+function getCommitSubjectsExcludingAsync(projectKey, head, excludes, max = 500) {
+  if (!HASH_RE.test(head) || !excludes.length || !excludes.every((h) => HASH_RE.test(h))) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let cwd;
+    try {
+      cwd = repoDir(projectKey);
+    } catch {
+      return resolve(null);
+    }
+    execFile(
+      'git',
+      ['log', `--max-count=${max}`, '--pretty=format:%s', head, '--not', ...excludes],
+      { cwd, env: GIT_ENV, timeout: 15_000, maxBuffer: 16 * 1024 * 1024 },
+      (err, stdout) => resolve(err ? null : stdout ? String(stdout).split('\n') : [])
+    );
+  });
+}
+
+// Whether the commit exists in the clone: true / false, or null when it can't
+// be told (no clone, not a repo, git missing, timed out). Only git saying the
+// object is invalid (messages forced to English), or a malformed hash, counts
+// as "gone".
+function commitExistsAsync(projectKey, hash) {
+  if (!HASH_RE.test(hash)) return Promise.resolve(false); // junk can never be read: treat as gone
+  return new Promise((resolve) => {
+    let cwd;
+    try {
+      cwd = repoDir(projectKey);
+    } catch {
+      return resolve(null);
+    }
+    if (!fs.existsSync(cwd)) return resolve(null);
+    execFile('git', ['cat-file', '-e', `${hash}^{commit}`], { cwd, env: { ...GIT_ENV, LC_ALL: 'C', LANGUAGE: 'C' }, timeout: 10_000 }, (err, _stdout, stderr) => {
+      if (!err) return resolve(true);
+      resolve(/not a valid object name|bad object|could not get object info/i.test(String(stderr)) ? false : null);
+    });
+  });
+}
+
 function getRemoteUrl(projectKey) {
   const dir = repoDir(projectKey);
   if (!fs.existsSync(dir)) return null;
@@ -201,6 +242,8 @@ module.exports = {
   getRecentCommits,
   getAncestorHashes,
   getCommitSubjectsExcluding,
+  getCommitSubjectsExcludingAsync,
+  commitExistsAsync,
   getRemoteUrl,
   setRemoteUrl,
   spawnBuild,

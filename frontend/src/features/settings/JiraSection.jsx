@@ -2,10 +2,11 @@ import { useRef, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { NativeSelect } from '@/components/ui/native-select';
 import { fetchJiraSettings, testJiraSettings, updateJiraSettings } from '@/lib/api';
 import { Card, Field, LoadError, LoadingList, SaveBar, SectionHeader, SwitchField, useConfigDraft } from '@/features/settings/ui';
 
-// Server shape: { enabled, site, clientId, hasSecret, dockyardUrl, projectKeys[] }.
+// Server shape: { enabled, site, clientId, hasSecret, dockyardUrl, projectKeys[], envTypes{}, envTypeGuesses{} }.
 // The secret is write-only: blank means "keep the saved one".
 const fromServer = (d) => ({
   enabled: !!d?.enabled,
@@ -15,8 +16,21 @@ const fromServer = (d) => ({
   hasSecret: !!d?.hasSecret,
   dockyardUrl: d?.dockyardUrl || '',
   projectKeys: (d?.projectKeys || []).join(', '),
+  envTypes: d?.envTypes || {},
+  envTypeGuesses: d?.envTypeGuesses || {},
 });
-const toServer = ({ hasSecret, clientSecret, ...rest }) => ({ ...rest, ...(clientSecret ? { clientSecret } : {}) });
+const toServer = ({ hasSecret, clientSecret, envTypeGuesses, ...rest }) => ({ ...rest, ...(clientSecret ? { clientSecret } : {}) });
+
+export const ENV_TYPES = ['production', 'staging', 'testing', 'development', 'unmapped'];
+
+// Sets or clears (type '') one override; keys stay sorted like the server's, so
+// changing a type and changing it back doesn't leave the form "unsaved".
+export function setEnvType(envTypes, env, type) {
+  // Built from entries (not obj[env] = ...), so an env named "__proto__" is a plain key.
+  const entries = Object.entries(envTypes).filter(([k]) => k !== env);
+  if (type) entries.push([env, type]);
+  return Object.fromEntries(entries.sort(([x], [y]) => x.localeCompare(y)));
+}
 
 function isDockyardUrl(url) {
   try {
@@ -76,12 +90,12 @@ export default function JiraSection() {
     <>
       <SectionHeader
         title="Jira"
-        description="Report builds to Jira Cloud so they appear in each ticket's Development panel. A build is linked to every ticket key in its branch name and in the commits since the last build it descends from."
+        description="Report builds and deployments to Jira Cloud so they appear in each ticket's Development panel. A build is linked to every ticket key in its branch name and in the commits since the last build it descends from; a deployment, to every ticket since the commit last deployed to that container in that environment."
       />
       {q.isError ? <LoadError what="Jira settings" error={q.error} /> : !draft ? <LoadingList /> : (
         <div className="space-y-4">
           <Card>
-            <SwitchField id="jira-enabled" label="Report builds to Jira" checked={draft.enabled} onCheckedChange={(v) => { setDraft((d) => ({ ...d, enabled: v })); setTestResult(null); }} />
+            <SwitchField id="jira-enabled" label="Report builds and deployments to Jira" checked={draft.enabled} onCheckedChange={(v) => { setDraft((d) => ({ ...d, enabled: v })); setTestResult(null); }} />
           </Card>
           <Card className="grid gap-4 sm:grid-cols-2">
             <Field label="Jira site" htmlFor="jira-site" hint="e.g. your-site.atlassian.net">
@@ -90,7 +104,7 @@ export default function JiraSection() {
             <Field label="Dockyard URL" htmlFor="jira-dockyard" hint="Public address of this Dockyard; Jira links each build here.">
               <Input id="jira-dockyard" className="h-10 font-mono" placeholder="https://dockyard.example.com" value={draft.dockyardUrl} onChange={set('dockyardUrl')} />
             </Field>
-            <Field label="Client ID" htmlFor="jira-client-id" hint="From Jira settings → Apps → OAuth credentials (Builds permission).">
+            <Field label="Client ID" htmlFor="jira-client-id" hint="From Jira settings → Apps → OAuth credentials (Builds and Deployments permissions).">
               <Input id="jira-client-id" className="h-10 font-mono" autoComplete="off" value={draft.clientId} onChange={set('clientId')} />
             </Field>
             <Field label="Secret" htmlFor="jira-secret" hint={draft.hasSecret ? 'Saved. Leave blank to keep it.' : undefined}>
@@ -110,6 +124,28 @@ export default function JiraSection() {
               )}
             </div>
           </Card>
+          {Object.keys(draft.envTypeGuesses).length > 0 && (
+            <Card>
+              <h3 className="mb-1 text-sm font-semibold">Environment types</h3>
+              <p className="mb-3 text-xs text-muted-foreground">How each environment appears in Jira. Auto guesses from the name.</p>
+              <ul className="grid gap-3 sm:grid-cols-2">
+                {Object.keys(draft.envTypeGuesses).sort().map((env) => (
+                  <li key={env}>
+                    <Field label={env} htmlFor={`jira-env-${env}`}>
+                      <NativeSelect
+                        id={`jira-env-${env}`}
+                        value={draft.envTypes[env] || ''}
+                        onChange={(e) => setDraft((d) => ({ ...d, envTypes: setEnvType(d.envTypes, env, e.target.value) }))}
+                      >
+                        <option value="">Auto ({draft.envTypeGuesses[env]})</option>
+                        {ENV_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+                      </NativeSelect>
+                    </Field>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
         </div>
       )}
       {draft && <SaveBar dirty={dirty} saving={saving} onSave={() => save()} error={enableError(draft)} />}

@@ -435,7 +435,8 @@ router.delete("/caprover-targets/:id", (req, res) => {
 // routes never return the secret, and the generic /config routes refuse 'jira'.
 
 router.get("/jira", (req, res) => {
-  res.json(require("../services/jira").getPublicConfig());
+  const jira = require("../services/jira");
+  res.json({ ...jira.getPublicConfig(), envTypeGuesses: jira.envTypeGuesses() });
 });
 
 router.put("/jira", (req, res) => {

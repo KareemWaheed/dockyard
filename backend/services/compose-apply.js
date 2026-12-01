@@ -119,7 +119,7 @@ async function applyComposeChange({ conn, exec, readFile, writeFile }, { dc, sta
     await exec(conn, limited(upSeconds, `${compose} up -d ${upArgs}`), localWait(upSeconds));
   } catch (err) {
     if (err.timedOut) {
-      throw new Error(`Deploy outcome unknown: the server did not answer within ${upSeconds + 60}s, so up may still be running or may have finished. The files were left as written (not rolled back); check the stack and its files.`);
+      throw Object.assign(new Error(`Deploy outcome unknown: the server did not answer within ${upSeconds + 60}s, so up may still be running or may have finished. The files were left as written (not rolled back); check the stack and its files.`), { outcomeUnknown: true });
     }
     throw new Error(`Deploy failed: ${killedNote(err, upSeconds)}${err.message} ${await restore()} Only files are rolled back: containers already recreated by up keep the new settings; check the running stack.`);
   }
