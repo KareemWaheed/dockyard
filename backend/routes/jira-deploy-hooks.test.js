@@ -13,7 +13,7 @@ process.env.CONFIG_PATH = path.join(tmp, 'missing.json');
 process.env.NOTES_PATH = path.join(tmp, 'notes.json');
 
 const files = {};
-const fail = { cmd: null, timedOut: false };
+const fail = { cmd: null, timedOut: false, writeTimeout: false };
 require.cache[require.resolve('../services/ssh')] = {
   exports: {
     connect: async () => ({}),
@@ -30,7 +30,10 @@ require.cache[require.resolve('../services/ssh')] = {
       if (p in files) return files[p];
       throw new Error(`Command failed (exit 1): cat: ${p}: No such file or directory`);
     },
-    writeFile: async (_c, p, content) => { files[p] = content; },
+    writeFile: async (_c, p, content) => {
+      if (fail.writeTimeout) throw Object.assign(new Error('Command timed out'), { timedOut: true });
+      files[p] = content;
+    },
   },
 };
 
@@ -169,6 +172,16 @@ server.listen(0, async () => {
     assert.strictEqual(timedOut.unknown, true);
     assert.strictEqual(timedOut.success, false);
     fail.cmd = null; fail.timedOut = false;
+    // a timed-out file write in update-tag never reached `up`: failed, not unknown
+    fail.writeTimeout = true;
+    r = await post('update-tag', { ...base, newTag: '7.0' });
+    assert.strictEqual(r.status, 500);
+    await settle();
+    const writeTimeout = reports.pop();
+    assert.strictEqual(writeTimeout.success, false);
+    assert.strictEqual(writeTimeout.unknown, false);
+    fail.writeTimeout = false;
+
     // a timed-out pull deployed nothing: failed, not unknown
     fail.cmd = ' pull '; fail.timedOut = true;
     r = await post('pull-recreate', base);
