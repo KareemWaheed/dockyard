@@ -121,14 +121,11 @@ function importConfig(db, payload) {
     }
 
     for (const [key, value] of Object.entries(app_config || {})) {
-      let stored = value;
-      if (
-        key === "jira" &&
-        value?.clientSecret &&
-        !String(value.clientSecret).startsWith("enc:v1:")
-      ) {
-        stored = { ...value, clientSecret: encrypt(value.clientSecret) };
-      }
+      // Export always writes the Jira secret decrypted, so always encrypt it here.
+      const stored =
+        key === "jira" && value?.clientSecret
+          ? { ...value, clientSecret: encrypt(String(value.clientSecret)) }
+          : value;
       db.prepare("INSERT INTO app_config (key, value_json) VALUES (?, ?)").run(
         key,
         JSON.stringify(stored)

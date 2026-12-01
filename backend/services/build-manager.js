@@ -159,6 +159,9 @@ function _runBuild(project, branch, args, awsEnv, runId, buildNumber) {
     db.prepare(
       "UPDATE build_runs SET status = 'failed', exit_code = 1, finished_at = datetime('now') WHERE id = ?"
     ).run(runId);
+    // No commits are known, so the branch name is the only source of keys.
+    jiraSafely("storeBuildIssueKeys", runId);
+    jiraSafely("reportBuildRun", runId);
     emitter.emit(`run:${runId}:done`, { exitCode: 1, status: "failed" });
     _dequeueNext();
     return;

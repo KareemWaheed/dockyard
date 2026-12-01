@@ -102,7 +102,8 @@ function getRecentCommits(projectKey, n = 3) {
   }
 }
 
-const HASH_RE = /^[0-9a-f]{7,40}$/;
+// SHA-1 (40) or SHA-256 (64) object ids, abbreviated or full.
+const HASH_RE = /^[0-9a-f]{7,64}$/;
 
 // Hashes reachable from `head` (head included; order not meaningful), capped at
 // `max`. One git call; null when it can't be read.

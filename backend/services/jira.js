@@ -12,7 +12,7 @@ const TOKEN_URL = "https://api.atlassian.com/oauth/token";
 const API_BASE = "https://api.atlassian.com/jira";
 const MAX_KEYS = 100; // Jira's limit per build/deployment
 const BASELINE_LOOKBACK = 30; // previous builds checked for a built ancestor
-const MAX_RANGE_COMMITS = 500;
+const MAX_RANGE_COMMITS = 2000; // commits read per range (keys are capped at 100 anyway)
 const HTTP_TIMEOUT_MS = 15_000;
 
 // A Jira key: project key (2–10 chars, starts with a letter) + number. Bounded
@@ -76,7 +76,8 @@ function validateDockyardUrl(url) {
   if (!url) return true;
   try {
     const u = new URL(url);
-    return u.protocol === "https:" || u.protocol === "http:";
+    // No credentials: the URL is sent to Jira in every build link.
+    return (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password;
   } catch {
     return false;
   }
@@ -104,7 +105,7 @@ function saveConfig(body = {}) {
   if (site && !validateSite(site))
     return { error: "Site must look like your-site.atlassian.net" };
   if (!validateDockyardUrl(dockyardUrl))
-    return { error: "Dockyard URL must be an http(s) URL" };
+    return { error: "Dockyard URL must be an http(s) URL without a username or password" };
   if (enabled && (!site || !clientId || !clientSecret || !dockyardUrl))
     return {
       error:
@@ -171,33 +172,46 @@ function computeBuildIssueKeys(runId) {
   let subjects = null;
 
   if (head) {
-    // Built head commit → that build's stored keys (null for pre-feature builds).
+    // Successfully built head commit → that build's stored keys (null for
+    // pre-feature builds); unsuccessful builds' keys, to carry over when there's
+    // no successful ancestor to bound the range.
     const builtAt = new Map();
+    const unsuccessful = [];
     for (const prev of db
       .prepare(
-        "SELECT commits_json, issue_keys_json FROM build_runs WHERE project = ? AND type = 'build' AND status = 'success' AND id < ? AND commits_json IS NOT NULL ORDER BY id DESC LIMIT ?"
+        "SELECT status, commits_json, issue_keys_json FROM build_runs WHERE project = ? AND type = 'build' AND id < ? AND commits_json IS NOT NULL ORDER BY id DESC LIMIT ?"
       )
       .all(run.project, run.id, BASELINE_LOOKBACK)) {
       const hash = parseJson(prev.commits_json, [])[0]?.hash;
-      if (hash && !builtAt.has(hash))
-        builtAt.set(hash, parseJson(prev.issue_keys_json, null));
+      const keys = parseJson(prev.issue_keys_json, null);
+      if (!hash) continue;
+      if (prev.status === "success") {
+        if (!builtAt.has(hash)) builtAt.set(hash, keys);
+      } else if (Array.isArray(keys)) {
+        unsuccessful.push({ hash, keys });
+      }
     }
     if (Array.isArray(builtAt.get(head))) {
       // Rebuild of a successfully built commit: it covers what that build covered.
       subjects = [];
       texts.push(...builtAt.get(head));
-    } else if (builtAt.size) {
-      const ancestors = getAncestorHashes(run.project, head) || [];
-      const builtAncestors = ancestors.filter(
-        (h) => h !== head && builtAt.has(h)
+    } else if (builtAt.size || unsuccessful.length) {
+      const ancestors = new Set(getAncestorHashes(run.project, head) || []);
+      const builtAncestors = [...builtAt.keys()].filter(
+        (h) => h !== head && ancestors.has(h)
       );
-      if (builtAncestors.length)
+      if (builtAncestors.length) {
+        // The range covers any failed builds after those ancestors too.
         subjects = getCommitSubjectsExcluding(
           run.project,
           head,
           builtAncestors,
           MAX_RANGE_COMMITS
         );
+      } else {
+        for (const u of unsuccessful)
+          if (ancestors.has(u.hash)) texts.push(...u.keys);
+      }
     }
   }
   if (!subjects) subjects = commits.map((c) => c.subject);

@@ -50,10 +50,30 @@ describe('Jira settings', () => {
 });
 
 describe('enableError', () => {
+  const base = { enabled: true, site: 'smart.atlassian.net', clientId: 'c', clientSecret: '', hasSecret: true, dockyardUrl: 'https://dock.example.com' };
   it('lists what is missing only when enabled', () => {
-    expect(enableError({ enabled: false })).toBe('');
-    expect(enableError({ enabled: true, site: 's', clientId: '', clientSecret: '', hasSecret: false, dockyardUrl: '' }))
-      .toBe('To enable reporting, fill in: client ID, secret, Dockyard URL');
-    expect(enableError({ enabled: true, site: 's', clientId: 'c', clientSecret: '', hasSecret: true, dockyardUrl: 'u' })).toBe('');
+    expect(enableError({ ...base, enabled: false, site: '', clientId: '', dockyardUrl: '' })).toBe('');
+    expect(enableError({ ...base, site: '', clientId: '  ', hasSecret: false, clientSecret: ' ', dockyardUrl: '' }))
+      .toBe('To enable reporting, fill in: site, client ID, secret, Dockyard URL');
+    expect(enableError(base)).toBe('');
+  });
+  it('checks the site and URL formats like the server', () => {
+    expect(enableError({ ...base, site: 'evil.com' })).toMatch(/atlassian\.net/);
+    expect(enableError({ ...base, enabled: false, dockyardUrl: 'https://u:p@dock.example.com' })).toMatch(/without a username/);
+    expect(enableError({ ...base, dockyardUrl: 'not a url' })).toMatch(/http\(s\) URL/);
+  });
+});
+
+describe('Jira settings test button', () => {
+  it('ignores a result that arrives after the fields changed', async () => {
+    let finish;
+    api.testJiraSettings.mockImplementation(() => new Promise((r) => { finish = r; }));
+    renderApp('/settings/jira');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Test connection' }));
+    await user.type(screen.getByLabelText('Client ID'), 'X');
+    finish({ ok: true, cloudId: 'c1' });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Test connection' })).toBeEnabled());
+    expect(screen.queryByText(/Connected to/)).not.toBeInTheDocument();
   });
 });

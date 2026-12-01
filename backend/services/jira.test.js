@@ -118,6 +118,7 @@ function installFetch() {
 
   await test("saveConfig: validates, encrypts the secret, never exposes it", () => {
     assert.ok(jira.saveConfig({ site: "evil.com" }).error);
+    assert.ok(jira.saveConfig({ dockyardUrl: "https://user:pw@dock.example.com" }).error, "no credentials in the URL");
     assert.ok(jira.saveConfig({ enabled: true, site: "x.atlassian.net" }).error);
     const saved = jira.saveConfig({
       enabled: true, site: "Smart.Atlassian.net", clientId: "cid", clientSecret: "s3cret",
@@ -202,10 +203,26 @@ function installFetch() {
     git("checkout", "-q", "main");
     const d1 = commit("SI-21 main work");
     assert.deepStrictEqual(build("dev", d1, ["x"]), ["SI-21"]);
-    git("merge", "-q", "--no-ff", "-m", "Merge branch 'feature/DNWL-20' into 'main'", "feature");
+    // A merge message with no key: if either side's commits were re-claimed,
+    // DNWL-20 or SI-21 would show up.
+    git("merge", "-q", "--no-ff", "-m", "Merge feature into main", "feature");
     const m = git("rev-parse", "HEAD");
-    // Both parents were built, so only the merge commit itself is new.
-    assert.deepStrictEqual(build("dev", m, ["x"]), ["DNWL-20"]);
+    assert.deepStrictEqual(build("dev", m, ["x"]), []);
+  });
+
+  await test("computeBuildIssueKeys: with no successful ancestor, failed ancestors' keys carry over", () => {
+    git("checkout", "-q", "--orphan", "fresh");
+    const o1 = commit("SI-30 start");
+    assert.deepStrictEqual(build("fresh", o1, ["SI-30 start"], "failed"), ["SI-30"]);
+    for (let i = 0; i < 4; i++) commit(`chore ${i}`); // pushes SI-30 out of the 3 recent commits
+    const o2 = commit("SI-31 more");
+    assert.deepStrictEqual(build("fresh", o2, ["SI-31 more", "chore 3", "chore 2"]).sort(), ["SI-30", "SI-31"]);
+    git("checkout", "-q", "main");
+  });
+
+  await test("computeBuildIssueKeys: a build with no commits (checkout failed) uses the branch name", () => {
+    const id = insertRun({ branch: "fix/SI-40_checkout", head: null });
+    assert.deepStrictEqual(jira.storeBuildIssueKeys(id), ["SI-40"]);
   });
 
   installFetch();
@@ -281,6 +298,11 @@ function installFetch() {
     const raw = JSON.parse(db.prepare("SELECT value_json FROM app_config WHERE key = 'jira'").get().value_json);
     assert.ok(raw.clientSecret.startsWith("enc:v1:"));
     assert.strictEqual(require("../encryption").decryptField(raw.clientSecret), "s3cret");
+    // A secret that merely looks like ciphertext is still encrypted on import.
+    importConfig(db, { ...dump, app_config: { ...dump.app_config, jira: { ...dump.app_config.jira, clientSecret: "enc:v1:abc" } } });
+    const raw2 = JSON.parse(db.prepare("SELECT value_json FROM app_config WHERE key = 'jira'").get().value_json);
+    assert.strictEqual(require("../encryption").decryptField(raw2.clientSecret), "enc:v1:abc");
+    importConfig(db, dump);
   });
 
   await test("reportBuildRun: network failure resolves to null, never throws", async () => {

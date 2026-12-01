@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -18,14 +18,28 @@ const fromServer = (d) => ({
 });
 const toServer = ({ hasSecret, clientSecret, ...rest }) => ({ ...rest, ...(clientSecret ? { clientSecret } : {}) });
 
-// Mirrors the server's rule so Save explains itself instead of failing.
+function isDockyardUrl(url) {
+  try {
+    const u = new URL(url);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+// Mirrors the server's rules so Save explains itself instead of failing.
 export function enableError(d) {
-  if (!d?.enabled) return '';
+  if (!d) return '';
+  const site = d.site.trim().toLowerCase();
+  const url = d.dockyardUrl.trim();
+  if (site && !/^[a-z0-9][a-z0-9-]*\.atlassian\.net$/.test(site)) return 'Jira site must look like your-site.atlassian.net';
+  if (url && !isDockyardUrl(url)) return 'Dockyard URL must be an http(s) URL without a username or password';
+  if (!d.enabled) return '';
   const missing = [
-    !d.site && 'site',
-    !d.clientId && 'client ID',
-    !d.clientSecret && !d.hasSecret && 'secret',
-    !d.dockyardUrl && 'Dockyard URL',
+    !site && 'site',
+    !d.clientId.trim() && 'client ID',
+    !d.clientSecret.trim() && !d.hasSecret && 'secret',
+    !url && 'Dockyard URL',
   ].filter(Boolean);
   return missing.length ? `To enable reporting, fill in: ${missing.join(', ')}` : '';
 }
@@ -36,19 +50,23 @@ export default function JiraSection() {
   });
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null); // { ok, text }
+  // Bumped on every edit, so a test that finishes after the fields changed is ignored.
+  const testGen = useRef(0);
   const set = (k) => (e) => {
+    testGen.current++;
     setDraft((d) => ({ ...d, [k]: e.target.value }));
     setTestResult(null);
   };
 
   const test = async () => {
+    const gen = ++testGen.current;
     setTesting(true);
     setTestResult(null);
     try {
       const r = await testJiraSettings({ site: draft.site, clientId: draft.clientId, clientSecret: draft.clientSecret || undefined });
-      setTestResult({ ok: true, text: `Connected to ${draft.site} (cloud ID ${r.cloudId})` });
+      if (gen === testGen.current) setTestResult({ ok: true, text: `Connected to ${draft.site} (cloud ID ${r.cloudId})` });
     } catch (err) {
-      setTestResult({ ok: false, text: `Test failed: ${err.message}` });
+      if (gen === testGen.current) setTestResult({ ok: false, text: `Test failed: ${err.message}` });
     } finally {
       setTesting(false);
     }
