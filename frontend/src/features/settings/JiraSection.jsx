@@ -143,14 +143,15 @@ export default function JiraSection() {
               <h3 className="mb-1 text-sm font-semibold">Environment URLs</h3>
               <p className="mb-3 text-xs text-muted-foreground">Where each environment's deployments link in Jira. A stack's own Public URL (Settings → Servers) wins; leave blank to link to Dockyard.</p>
               <ul className="grid gap-3 sm:grid-cols-2">
-                {Object.keys(draft.envTypeGuesses).sort().map((env) => (
+                {/* Current envs plus any with a saved URL (e.g. a deleted env), so every stored URL can be cleared. */}
+                {[...new Set([...Object.keys(draft.envTypeGuesses), ...Object.keys(draft.envUrls)])].sort().map((env) => (
                   <li key={env}>
-                    <Field label={`${env} URL`} htmlFor={`jira-url-${env}`}>
+                    <Field label={`URL for ${env}`} htmlFor={`jira-url-${env}`}>
                       <Input
                         id={`jira-url-${env}`}
                         className="h-10 font-mono"
                         placeholder="https://…"
-                        value={draft.envUrls[env] || ''}
+                        value={Object.hasOwn(draft.envUrls, env) ? draft.envUrls[env] : ''}
                         onChange={(e) => setDraft((d) => ({ ...d, envUrls: setEnvUrl(d.envUrls, env, e.target.value) }))}
                       />
                     </Field>

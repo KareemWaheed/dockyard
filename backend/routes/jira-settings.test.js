@@ -78,6 +78,13 @@ server.listen(0, async () => {
     assert.strictEqual(r.status, 200, await r.clone().text());
     const box = (await (await json("GET", "/servers")).json()).find((x) => x.env_key === "box");
     assert.deepStrictEqual(box.stacks.map((x) => [x.name, x.public_url]), [["Beta", "https://beta.example.com"], ["Main", null]]);
+    // Saving the stack without a publicUrl (blank in the form) clears it.
+    const beta = box.stacks.find((x) => x.name === "Beta");
+    r = await json("PUT", `/servers/${box.id}`, { ...serverBody(box.stacks.map((x) => ({ id: x.id, name: x.name, path: x.path }))), knownIds: box.stacks.map((x) => x.id) });
+    assert.strictEqual(r.status, 200, await r.clone().text());
+    const after = (await (await json("GET", "/servers")).json()).find((x) => x.env_key === "box");
+    assert.strictEqual(after.stacks.find((x) => x.id === beta.id).public_url, null);
+
     r = await json("POST", "/servers", { ...serverBody([{ name: "Bad", path: "/x.yml", publicUrl: "ftp://nope" }]), env_key: "box2" });
     assert.strictEqual(r.status, 400);
     assert.match((await r.json()).error, /Public URL/);

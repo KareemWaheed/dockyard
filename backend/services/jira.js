@@ -122,7 +122,7 @@ function cleanPublicUrl(url) {
   try {
     const u = new URL(s);
     if ((u.protocol !== "https:" && u.protocol !== "http:") || u.username || u.password) return null;
-    return s;
+    return u.href.replace(/\/+$/, ""); // normalised: the parser drops tabs/newlines
   } catch {
     return null;
   }
@@ -603,24 +603,23 @@ function recordDeployedCommit(env, container, build) {
   ).run(env, container, build.project, head);
 }
 
-// The Jira environment a deploy lands in. On a server with several stacks,
-// each stack is its own environment ("stage · Beta"), so their latest deploys
-// don't replace each other; the type still comes from the server's env.
+// The Jira environment a deploy lands in. A stack named "Main" (the default
+// name) is the server's env itself ("dev"); any other stack is its own
+// environment ("stage · Beta"), so their latest deploys don't replace each
+// other. Stable: it never depends on which other stacks exist. The id uses the
+// stack's row id, so renaming a stack keeps its history. The type comes from
+// the env.
 function deploymentEnvironment(env, stack, envTypes) {
   const type = environmentType(env, envTypes);
-  if (stack?.id != null && stack.serverId != null) {
-    const { n } = db
-      .prepare("SELECT COUNT(*) AS n FROM compose_stacks WHERE server_id = ? AND hidden = 0")
-      .get(stack.serverId);
-    if (n > 1)
-      return { id: clip(`${env}/stack-${stack.id}`), displayName: clip(`${env} · ${stack.name || stack.id}`), type };
-  }
+  const name = String(stack?.name ?? "").trim();
+  if (stack?.id != null && name && name.toLowerCase() !== "main")
+    return { id: clip(`${env}/stack-${stack.id}`), displayName: clip(`${env} · ${name}`), type };
   return { id: clip(env), displayName: clip(env), type };
 }
 
 // Where a deployment links: the stack's public URL, else the env's, else Dockyard.
 function deploymentUrl({ stack, env, envUrls, fallback }) {
-  return cleanPublicUrl(stack?.publicUrl) || envUrls[env] || fallback;
+  return cleanPublicUrl(stack?.publicUrl) || (Object.hasOwn(envUrls, env) ? envUrls[env] : null) || fallback;
 }
 
 function deploymentPayload({ build, env, environment, tag, oldTag, container, state, url, dockyardUrl, sequence, lastUpdated, keys }) {

@@ -109,17 +109,19 @@ describe('Jira environment types', () => {
 
 describe('Jira environment URLs', () => {
   it('saves trimmed URLs per environment and refuses bad ones', async () => {
-    api.fetchJiraSettings.mockResolvedValue({ ...saved, envUrls: { prod: 'https://app.example.com' }, envTypeGuesses: { stage: 'staging', prod: 'production' } });
+    api.fetchJiraSettings.mockResolvedValue({ ...saved, envUrls: { prod: 'https://app.example.com', gone: 'https://old.example.com' }, envTypeGuesses: { stage: 'staging', prod: 'production' } });
     api.updateJiraSettings.mockResolvedValue(saved);
     renderApp('/settings/jira');
     const user = userEvent.setup();
-    const stage = await screen.findByLabelText('stage URL');
-    expect(screen.getByLabelText('prod URL')).toHaveValue('https://app.example.com');
+    const stage = await screen.findByLabelText('URL for stage');
+    expect(screen.getByLabelText('URL for prod')).toHaveValue('https://app.example.com');
+    expect(screen.getByLabelText('URL for gone')).toHaveValue('https://old.example.com'); // a deleted env's URL is still listed
     await user.type(stage, 'ftp://x');
     expect(screen.getByText('URL for stage must be an http(s) URL without a username or password')).toBeInTheDocument();
     await user.clear(stage);
     await user.type(stage, ' https://stage.example.com ');
-    await user.clear(screen.getByLabelText('prod URL'));
+    await user.clear(screen.getByLabelText('URL for prod'));
+    await user.clear(screen.getByLabelText('URL for gone'));
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(api.updateJiraSettings).toHaveBeenCalled());
     expect(api.updateJiraSettings.mock.calls[0][0].envUrls).toEqual({ stage: 'https://stage.example.com' });
