@@ -28,7 +28,7 @@ server.listen(0, async () => {
     let r = await json("GET", "/jira");
     assert.strictEqual(r.status, 200);
     assert.deepStrictEqual(await r.json(), {
-      enabled: false, site: "", clientId: "", hasSecret: false, dockyardUrl: "", projectKeys: [], envTypes: {}, envTypeGuesses: {},
+      enabled: false, site: "", clientId: "", hasSecret: false, dockyardUrl: "", projectKeys: [], envTypes: {}, envUrls: {}, envTypeGuesses: {},
     });
 
     // Enabling without credentials is refused.
@@ -71,6 +71,16 @@ server.listen(0, async () => {
     r = await json("POST", "/jira/test", {});
     assert.strictEqual(r.status, 422);
     assert.match((await r.json()).error, /401/);
+
+    // A stack's public URL (linked from Jira deployments) is saved trimmed, and validated.
+    const serverBody = (stacks) => ({ env_key: "box", name: "Box", host: "h", ssh_username: "u", ssh_password: "p", stacks });
+    r = await json("POST", "/servers", serverBody([{ name: "Beta", path: "/b.yml", publicUrl: "https://beta.example.com/" }, { name: "Main", path: "/m.yml" }]));
+    assert.strictEqual(r.status, 200, await r.clone().text());
+    const box = (await (await json("GET", "/servers")).json()).find((x) => x.env_key === "box");
+    assert.deepStrictEqual(box.stacks.map((x) => [x.name, x.public_url]), [["Beta", "https://beta.example.com"], ["Main", null]]);
+    r = await json("POST", "/servers", { ...serverBody([{ name: "Bad", path: "/x.yml", publicUrl: "ftp://nope" }]), env_key: "box2" });
+    assert.strictEqual(r.status, 400);
+    assert.match((await r.json()).error, /Public URL/);
 
     console.log("jira settings routes: all tests passed");
     server.close();

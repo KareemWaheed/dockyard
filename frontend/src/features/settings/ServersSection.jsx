@@ -38,7 +38,7 @@ export function serverToForm(s) {
     stacks: s.stacks?.length
       ? s.stacks.map((st) => ({
           id: st.id, auto: !!st.auto, hidden: !!st.hidden, lastError: st.last_error || '',
-          name: st.name, path: st.path, versionInfo: versionInfoMapToRows(st.versionInfo),
+          name: st.name, path: st.path, publicUrl: st.public_url || '', versionInfo: versionInfoMapToRows(st.versionInfo),
         }))
       : [emptyStack()],
     knownIds: (s.stacks || []).map((st) => st.id).filter((id) => id != null),
@@ -74,6 +74,8 @@ export function formToBody(form) {
     stacks: form.stacks.filter((s) => s.path && (s.name || s.auto)).map((s) => ({
       ...(s.id != null && { id: s.id }),
       name: s.name, path: s.path, versionInfo: versionInfoRowsToMap(s.versionInfo),
+      // Left out when blank: the server then clears it.
+      ...(s.publicUrl?.trim() && { publicUrl: s.publicUrl.trim() }),
       ...(s.hidden && { hidden: true }),
     })),
     // The server deletes only rows this form knew about (a manual row left out) or removed
@@ -178,6 +180,9 @@ function ServerForm({ form, setForm, editing }) {
                 <Trash2 className="size-4" />
               </Button>
             </div>
+            <Field label="Public URL" htmlFor={`stack-${i}-url`} hint="Optional. What this stack serves (e.g. the beta web app); Jira deployments link here.">
+              <Input id={`stack-${i}-url`} className="h-10 font-mono" placeholder="https://beta.example.com" value={st.publicUrl || ''} onChange={(e) => setStack(i, { publicUrl: e.target.value })} />
+            </Field>
             {!st.auto && st.lastError && (
               <p className="text-xs text-bad">Last poll error: {st.lastError}</p>
             )}

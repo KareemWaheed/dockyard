@@ -283,6 +283,10 @@ try {
 try {
   db.exec("ALTER TABLE compose_stacks ADD COLUMN last_error TEXT");
 } catch {}
+// Public address of what the stack serves (e.g. the beta web app), linked from Jira deployments.
+try {
+  db.exec("ALTER TABLE compose_stacks ADD COLUMN public_url TEXT");
+} catch {}
 
 // Ensure projects have params arrays (migration for pre-params configs)
 try {

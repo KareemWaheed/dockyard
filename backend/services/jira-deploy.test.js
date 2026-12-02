@@ -335,6 +335,38 @@ const sent = () =>
     assert.strictEqual(lastState("dev", "caprover/web2"), undefined);
   });
 
+  await test("each stack on a multi-stack server is its own Jira environment", () => {
+    const sid = db.prepare("INSERT INTO servers (env_key, name, host, ssh_username) VALUES ('box2','s','h','u')").run().lastInsertRowid;
+    const beta = db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Beta', '/b.yml')").run(sid).lastInsertRowid;
+    db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'preprod', '/p.yml')").run(sid);
+    const hidden = db.prepare("INSERT INTO compose_stacks (server_id, name, path, hidden) VALUES (?, 'old', '/o.yml', 1)").run(sid).lastInsertRowid;
+    assert.deepStrictEqual(jira.deploymentEnvironment("box2", { id: beta, serverId: sid, name: "Beta" }, {}),
+      { id: `box2/stack-${beta}`, displayName: "box2 · Beta", type: "unmapped" });
+    assert.strictEqual(jira.deploymentEnvironment("stage", { id: beta, serverId: sid, name: "Beta" }, {}).type, "staging", "type from the env key");
+    // A single visible stack (the hidden one doesn't count) keeps the plain env.
+    const one = db.prepare("INSERT INTO servers (env_key, name, host, ssh_username) VALUES ('solo','s','h','u')").run().lastInsertRowid;
+    const main = db.prepare("INSERT INTO compose_stacks (server_id, name, path) VALUES (?, 'Main', '/m.yml')").run(one).lastInsertRowid;
+    db.prepare("INSERT INTO compose_stacks (server_id, name, path, hidden) VALUES (?, 'x', '/x.yml', 1)").run(one);
+    assert.deepStrictEqual(jira.deploymentEnvironment("solo", { id: main, serverId: one, name: "Main" }, {}), { id: "solo", displayName: "solo", type: "unmapped" });
+    assert.deepStrictEqual(jira.deploymentEnvironment("dev", null, {}), { id: "dev", displayName: "dev", type: "development" });
+    assert.ok(hidden);
+  });
+
+  await test("deployment link: stack URL, else env URL, else the Dockyard page", async () => {
+    assert.ok(jira.saveConfig({ envUrls: { stage: "javascript:alert(1)" } }).error, "bad env URL refused");
+    assert.deepStrictEqual(jira.saveConfig({ envUrls: { stage: "https://stage.example.com/", dev: "" } }).envUrls, { stage: "https://stage.example.com" });
+    const deployUrl = async (stack) => {
+      calls = [];
+      await jira.reportComposeDeploy({ env: "stage", stack, container: `api-${Math.random()}`, imageRef: `${REG}:1.1`, oldTag: null, success: true });
+      return sent()[0].url;
+    };
+    assert.strictEqual(await deployUrl({ id: 9999, serverId: 9999, name: "Beta", publicUrl: "https://beta.example.com" }), "https://beta.example.com");
+    assert.strictEqual(await deployUrl({ id: 9999, serverId: 9999, name: "Beta", publicUrl: null }), "https://stage.example.com");
+    assert.strictEqual(await deployUrl({ id: 9999, serverId: 9999, name: "Beta", publicUrl: "https://u:p@bad.example.com" }), "https://stage.example.com", "a URL with credentials is ignored");
+    jira.saveConfig({ envUrls: {} });
+    assert.ok((await deployUrl(null)).startsWith("https://dock.example.com/env/stage/api-"));
+  });
+
   await test("never throws: a broken run id or missing args resolves to null", async () => {
     assert.strictEqual(await jira.reportCapRoverDeployRun(999999), null);
     assert.strictEqual(await jira.reportComposeDeploy({}), null);

@@ -64,6 +64,13 @@ app.use(express.json());
 app.use('/api/containers', require('./containers'));
 const server = http.createServer(app);
 const base = { stackPath: '/srv/app/docker-compose.yml', serviceName: 'web', stackName: 'App' };
+// Pops the latest report; its stack is checked separately (lastStack).
+let lastStack;
+const popReport = () => {
+  const r = reports.pop();
+  if (r) { lastStack = r.stack; delete r.stack; }
+  return r;
+};
 const settle = () => new Promise((r) => setTimeout(r, 50));
 const compose = (image) => `services:\n  web:\n    image: "${image}"\n`;
 
@@ -79,7 +86,8 @@ server.listen(0, async () => {
     let r = await post('update-tag', { ...base, newTag: '2.0' });
     assert.strictEqual(r.status, 200, await r.text());
     await settle();
-    assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg.example.com/team/api:2.0', oldTag: '1.0', success: true });
+    assert.deepStrictEqual(popReport(), { env: 'stage', container: 'web', imageRef: 'reg.example.com/team/api:2.0', oldTag: '1.0', success: true });
+    assert.deepStrictEqual(lastStack, { id: 1, serverId: 1, name: 'App', publicUrl: null }, 'the targeted stack is passed along');
 
     // env mode: tag from .env, registry with a port
     files['/srv/app/docker-compose.yml'] = compose('reg:5000/api:${TAG:-latest}');
@@ -87,14 +95,14 @@ server.listen(0, async () => {
     r = await post('update-tag', { ...base, newTag: '3.0' });
     assert.strictEqual(r.status, 200, await r.text());
     await settle();
-    assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:3.0', oldTag: '2.0', success: true });
+    assert.deepStrictEqual(popReport(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:3.0', oldTag: '2.0', success: true });
 
     // a deploy that fails after the edit is reported as failed, with the same ref
     fail.cmd = 'up -d';
     r = await post('update-tag', { ...base, newTag: '4.0' });
     assert.strictEqual(r.status, 500);
     await settle();
-    const failed = reports.pop();
+    const failed = popReport();
     assert.strictEqual(failed.success, false);
     assert.strictEqual(failed.imageRef, 'reg:5000/api:4.0');
     fail.cmd = null;
@@ -105,7 +113,7 @@ server.listen(0, async () => {
     r = await post('update-tag', { ...base, newTag: '1.1' });
     assert.strictEqual(r.status, 200, await r.text());
     await settle();
-    assert.strictEqual(reports.pop().imageRef, 'reg.example.com/api:1.1');
+    assert.strictEqual(popReport().imageRef, 'reg.example.com/api:1.1');
 
     // an edit refused before any deploy (no tag to replace) isn't a failed deployment
     files['/srv/app/docker-compose.yml'] = 'services:\n  web:\n    image: reg/api\n';
@@ -120,14 +128,14 @@ server.listen(0, async () => {
     r = await post('pull-recreate', base);
     assert.strictEqual(r.status, 200, await r.text());
     await settle();
-    assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: true });
+    assert.deepStrictEqual(popReport(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: true });
 
     // a failed pull is reported as failed, for the ref that was being pulled
     fail.cmd = ' pull ';
     r = await post('pull-recreate', base);
     assert.strictEqual(r.status, 500);
     await settle();
-    assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: false, unknown: false });
+    assert.deepStrictEqual(popReport(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: false, unknown: false });
     fail.cmd = null;
 
     // image refs resolved from .env and compose defaults
@@ -148,7 +156,7 @@ server.listen(0, async () => {
       assert.strictEqual(r.status, 200, `${image}: ${await r.text()}`);
       await settle();
       if (want === null) { assert.strictEqual(reports.length, 0, image); continue; }
-      assert.strictEqual(reports.pop()?.imageRef, want, image);
+      assert.strictEqual(popReport()?.imageRef, want, image);
     }
 
     // unresolvable variables and digest pins: not reported (the deploy still succeeds)
@@ -168,11 +176,11 @@ server.listen(0, async () => {
     r = await post('pull-recreate', base);
     assert.strictEqual(r.status, 500);
     await settle();
-    assert.deepStrictEqual(reports.pop(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: false, unknown: true });
+    assert.deepStrictEqual(popReport(), { env: 'stage', container: 'web', imageRef: 'reg:5000/api:mutable', oldTag: null, success: false, unknown: true });
     r = await post('update-tag', { ...base, newTag: '6.0' });
     assert.strictEqual(r.status, 500);
     await settle();
-    const timedOut = reports.pop();
+    const timedOut = popReport();
     assert.strictEqual(timedOut.unknown, true);
     assert.strictEqual(timedOut.success, false);
     fail.cmd = null; fail.timedOut = false;
@@ -181,7 +189,7 @@ server.listen(0, async () => {
     r = await post('update-tag', { ...base, newTag: '7.0' });
     assert.strictEqual(r.status, 500);
     await settle();
-    const writeTimeout = reports.pop();
+    const writeTimeout = popReport();
     assert.strictEqual(writeTimeout.success, false);
     assert.strictEqual(writeTimeout.unknown, false);
     fail.writeTimeout = false;
@@ -202,7 +210,7 @@ server.listen(0, async () => {
     r = await post('pull-recreate', base);
     assert.strictEqual(r.status, 500);
     await settle();
-    const pullTimeout = reports.pop();
+    const pullTimeout = popReport();
     assert.strictEqual(pullTimeout.success, false);
     assert.strictEqual(pullTimeout.unknown, false);
     fail.cmd = null; fail.timedOut = false;

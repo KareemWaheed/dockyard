@@ -148,6 +148,12 @@ function jiraActive() {
   }
 }
 
+// The stack a request targets, as the Jira reporter needs it.
+function jiraStack(res) {
+  const st = res.locals.stack;
+  return st ? { id: st.id, serverId: st.server_id, name: st.name, publicUrl: st.public_url } : null;
+}
+
 function reportDeployToJira(args) {
   try {
     if (args.imageRef) require('../services/jira').reportComposeDeploy(args);
@@ -291,14 +297,14 @@ router.post('/:env/:containerName/pull-recreate', async (req, res) => {
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'pull-recreate', success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'pull-recreate', durationMs: Date.now() - startTime, success: true }).catch(() => {});
     res.json({ ok: true });
-    reportDeployToJira({ env, container: containerName, imageRef, oldTag: null, success: true });
+    reportDeployToJira({ env, stack: jiraStack(res), container: containerName, imageRef, oldTag: null, success: true });
   } catch (err) {
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'pull-recreate', success: false, errorMessage: err.message, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'pull-recreate', success: false, error: err.message }).catch(() => {});
     res.status(500).json({ error: err.message });
     // Deployed if `up` went through (a later step failed); unknown only if `up`
     // itself timed out (a timed-out pull deployed nothing).
-    reportDeployToJira({ env, container: containerName, imageRef, oldTag: null, success: deployed, unknown: !deployed && upStarted && !!err.timedOut });
+    reportDeployToJira({ env, stack: jiraStack(res), container: containerName, imageRef, oldTag: null, success: deployed, unknown: !deployed && upStarted && !!err.timedOut });
   }
 });
 
@@ -397,13 +403,13 @@ router.post('/:env/:containerName/update-tag', async (req, res) => {
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'update-tag', oldTag, newTag, success: true, durationMs: Date.now() - startTime, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'update-tag', fromTag: oldTag, toTag: newTag, durationMs: Date.now() - startTime, success: true }).catch(() => {});
     res.json({ ok: true });
-    reportDeployToJira({ env, container: containerName, imageRef: deployedRef, oldTag, success: true });
+    reportDeployToJira({ env, stack: jiraStack(res), container: containerName, imageRef: deployedRef, oldTag, success: true });
   } catch (err) {
     writeHistory({ env, containerName, serviceName, stackPath, stackName, action: 'update-tag', success: false, errorMessage: err.message, noteSnapshot });
     notifyDeploy({ env, container: containerName, action: 'update-tag', success: false, error: err.message }).catch(() => {});
     res.status(500).json({ error: err.message });
     // A failure after the deploy went through (e.g. saving the note) still deployed it.
-    reportDeployToJira({ env, container: containerName, imageRef: deployedRef, oldTag, success: deployed, unknown: !deployed && !!err.outcomeUnknown });
+    reportDeployToJira({ env, stack: jiraStack(res), container: containerName, imageRef: deployedRef, oldTag, success: deployed, unknown: !deployed && !!err.outcomeUnknown });
   }
 });
 

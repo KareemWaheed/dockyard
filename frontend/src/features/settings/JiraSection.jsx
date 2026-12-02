@@ -6,7 +6,7 @@ import { NativeSelect } from '@/components/ui/native-select';
 import { fetchJiraSettings, testJiraSettings, updateJiraSettings } from '@/lib/api';
 import { Card, Field, LoadError, LoadingList, SaveBar, SectionHeader, SwitchField, useConfigDraft } from '@/features/settings/ui';
 
-// Server shape: { enabled, site, clientId, hasSecret, dockyardUrl, projectKeys[], envTypes{}, envTypeGuesses{} }.
+// Server shape: { enabled, site, clientId, hasSecret, dockyardUrl, projectKeys[], envTypes{}, envUrls{}, envTypeGuesses{} }.
 // The secret is write-only: blank means "keep the saved one".
 const fromServer = (d) => ({
   enabled: !!d?.enabled,
@@ -17,9 +17,21 @@ const fromServer = (d) => ({
   dockyardUrl: d?.dockyardUrl || '',
   projectKeys: (d?.projectKeys || []).join(', '),
   envTypes: d?.envTypes || {},
+  envUrls: d?.envUrls || {},
   envTypeGuesses: d?.envTypeGuesses || {},
 });
-const toServer = ({ hasSecret, clientSecret, envTypeGuesses, ...rest }) => ({ ...rest, ...(clientSecret ? { clientSecret } : {}) });
+const toServer = ({ hasSecret, clientSecret, envTypeGuesses, envUrls, ...rest }) => ({
+  ...rest,
+  envUrls: Object.fromEntries(Object.entries(envUrls).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v)),
+  ...(clientSecret ? { clientSecret } : {}),
+});
+
+// Sets or clears one env URL, keys sorted like the server's (see setEnvType).
+export function setEnvUrl(envUrls, env, url) {
+  const entries = Object.entries(envUrls).filter(([k]) => k !== env);
+  if (url) entries.push([env, url]);
+  return Object.fromEntries(entries.sort(([x], [y]) => x.localeCompare(y)));
+}
 
 export const ENV_TYPES = ['production', 'staging', 'testing', 'development', 'unmapped'];
 
@@ -48,6 +60,8 @@ export function enableError(d) {
   const url = d.dockyardUrl.trim();
   if (site && !/^[a-z0-9][a-z0-9-]*\.atlassian\.net$/.test(site)) return 'Jira site must look like your-site.atlassian.net';
   if (url && !isDockyardUrl(url)) return 'Dockyard URL must be an http(s) URL without a username or password';
+  const badEnv = Object.entries(d.envUrls || {}).find(([, v]) => v.trim() && !isDockyardUrl(v.trim()));
+  if (badEnv) return `URL for ${badEnv[0]} must be an http(s) URL without a username or password`;
   if (!d.enabled) return '';
   const missing = [
     !site && 'site',
@@ -124,6 +138,27 @@ export default function JiraSection() {
               )}
             </div>
           </Card>
+          {Object.keys(draft.envTypeGuesses).length > 0 && (
+            <Card>
+              <h3 className="mb-1 text-sm font-semibold">Environment URLs</h3>
+              <p className="mb-3 text-xs text-muted-foreground">Where each environment's deployments link in Jira. A stack's own Public URL (Settings → Servers) wins; leave blank to link to Dockyard.</p>
+              <ul className="grid gap-3 sm:grid-cols-2">
+                {Object.keys(draft.envTypeGuesses).sort().map((env) => (
+                  <li key={env}>
+                    <Field label={`${env} URL`} htmlFor={`jira-url-${env}`}>
+                      <Input
+                        id={`jira-url-${env}`}
+                        className="h-10 font-mono"
+                        placeholder="https://…"
+                        value={draft.envUrls[env] || ''}
+                        onChange={(e) => setDraft((d) => ({ ...d, envUrls: setEnvUrl(d.envUrls, env, e.target.value) }))}
+                      />
+                    </Field>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
           {Object.keys(draft.envTypeGuesses).length > 0 && (
             <Card>
               <h3 className="mb-1 text-sm font-semibold">Environment types</h3>

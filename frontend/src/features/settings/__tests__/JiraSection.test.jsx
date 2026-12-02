@@ -34,7 +34,7 @@ describe('Jira settings', () => {
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(api.updateJiraSettings).toHaveBeenCalled());
     const body = api.updateJiraSettings.mock.calls[0][0];
-    expect(body).toEqual({ enabled: true, site: 'smart.atlassian.net', clientId: 'cid2', dockyardUrl: 'https://dock.example.com', projectKeys: 'SI, DNWL', envTypes: {} });
+    expect(body).toEqual({ enabled: true, site: 'smart.atlassian.net', clientId: 'cid2', dockyardUrl: 'https://dock.example.com', projectKeys: 'SI, DNWL', envTypes: {}, envUrls: {} });
     expect(body).not.toHaveProperty('clientSecret');
     expect(body).not.toHaveProperty('hasSecret');
   });
@@ -104,5 +104,24 @@ describe('Jira environment types', () => {
     const sent = api.updateJiraSettings.mock.calls[0][0];
     expect(sent.envTypes).toEqual({ sso: 'testing' });
     expect(sent).not.toHaveProperty('envTypeGuesses');
+  });
+});
+
+describe('Jira environment URLs', () => {
+  it('saves trimmed URLs per environment and refuses bad ones', async () => {
+    api.fetchJiraSettings.mockResolvedValue({ ...saved, envUrls: { prod: 'https://app.example.com' }, envTypeGuesses: { stage: 'staging', prod: 'production' } });
+    api.updateJiraSettings.mockResolvedValue(saved);
+    renderApp('/settings/jira');
+    const user = userEvent.setup();
+    const stage = await screen.findByLabelText('stage URL');
+    expect(screen.getByLabelText('prod URL')).toHaveValue('https://app.example.com');
+    await user.type(stage, 'ftp://x');
+    expect(screen.getByText('URL for stage must be an http(s) URL without a username or password')).toBeInTheDocument();
+    await user.clear(stage);
+    await user.type(stage, ' https://stage.example.com ');
+    await user.clear(screen.getByLabelText('prod URL'));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(api.updateJiraSettings).toHaveBeenCalled());
+    expect(api.updateJiraSettings.mock.calls[0][0].envUrls).toEqual({ stage: 'https://stage.example.com' });
   });
 });
