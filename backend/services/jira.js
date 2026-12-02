@@ -110,7 +110,34 @@ function getPublicConfig() {
     dockyardUrl: c.dockyardUrl || "",
     projectKeys: normalizeProjectKeys(c.projectKeys),
     envTypes: normalizeEnvTypes(c.envTypes),
+    envUrls: normalizeEnvUrls(c.envUrls),
   };
+}
+
+// An http(s) URL without credentials (it's sent to Jira), trailing slash dropped;
+// null when empty or invalid.
+function cleanPublicUrl(url) {
+  const s = String(url ?? "").trim().replace(/\/+$/, "");
+  if (!s || s.length > 2000) return null;
+  try {
+    const u = new URL(s);
+    if ((u.protocol !== "https:" && u.protocol !== "http:") || u.username || u.password) return null;
+    return u.href.replace(/\/+$/, ""); // normalised: the parser drops tabs/newlines
+  } catch {
+    return null;
+  }
+}
+
+// { envKey: url } — the link for deployments to that env (when the stack has none).
+function normalizeEnvUrls(map) {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return {};
+  return Object.fromEntries(
+    Object.entries(map)
+      .filter(([env]) => env.length <= 200 && !/[\x00-\x1f]/.test(env))
+      .map(([env, url]) => [env, cleanPublicUrl(url)])
+      .filter(([, url]) => url)
+      .sort(([a], [b]) => a.localeCompare(b))
+  );
 }
 
 function validateSite(site) {
@@ -143,6 +170,12 @@ function saveConfig(body = {}) {
     body.projectKeys ?? current.projectKeys
   );
   const envTypes = normalizeEnvTypes(body.envTypes ?? current.envTypes);
+  const rawEnvUrls = body.envUrls ?? current.envUrls ?? {};
+  const envUrls = normalizeEnvUrls(rawEnvUrls);
+  const badUrl = Object.entries(rawEnvUrls && typeof rawEnvUrls === "object" ? rawEnvUrls : {})
+    .find(([, url]) => String(url ?? "").trim() && !cleanPublicUrl(url));
+  if (badUrl)
+    return { error: `URL for ${badUrl[0]} must be an http(s) URL without a username or password` };
   const newSecret = String(body.clientSecret ?? "").trim();
   const clientSecret = newSecret
     ? encrypt(newSecret)
@@ -170,6 +203,7 @@ function saveConfig(body = {}) {
       dockyardUrl,
       projectKeys,
       envTypes,
+      envUrls,
     })
   );
   resetCaches();
@@ -569,7 +603,26 @@ function recordDeployedCommit(env, container, build) {
   ).run(env, container, build.project, head);
 }
 
-function deploymentPayload({ build, env, tag, oldTag, container, state, url, dockyardUrl, sequence, lastUpdated, keys, envTypes }) {
+// The Jira environment a deploy lands in. A stack named "Main" (the default
+// name) is the server's env itself ("dev"); any other stack is its own
+// environment ("stage · Beta"), so their latest deploys don't replace each
+// other. Stable: it never depends on which other stacks exist. The id uses the
+// stack's row id, so renaming a stack keeps its history. The type comes from
+// the env.
+function deploymentEnvironment(env, stack, envTypes) {
+  const type = environmentType(env, envTypes);
+  const name = String(stack?.name ?? "").trim();
+  if (stack?.id != null && name && name.toLowerCase() !== "main")
+    return { id: clip(`${env}/stack-${stack.id}`), displayName: clip(`${env} · ${name}`), type };
+  return { id: clip(env), displayName: clip(env), type };
+}
+
+// Where a deployment links: the stack's public URL, else the env's, else Dockyard.
+function deploymentUrl({ stack, env, envUrls, fallback }) {
+  return cleanPublicUrl(stack?.publicUrl) || (Object.hasOwn(envUrls, env) ? envUrls[env] : null) || fallback;
+}
+
+function deploymentPayload({ build, env, environment, tag, oldTag, container, state, url, dockyardUrl, sequence, lastUpdated, keys }) {
   const project = getProject(build.project);
   const name = project?.name || build.project;
   return {
@@ -588,7 +641,7 @@ function deploymentPayload({ build, env, tag, oldTag, container, state, url, doc
       displayName: clip(name),
       url: `${dockyardUrl}/builds/${encodeURIComponent(build.project)}`,
     },
-    environment: { id: clip(env), displayName: clip(env), type: environmentType(env, envTypes) },
+    environment,
   };
 }
 
@@ -621,7 +674,7 @@ function enqueue(key, work) {
 // the range.
 // Order and timestamp are captured up front so a slow report can't outrank a
 // later one. Never throws; resolves to the API result or null.
-function sendDeployment({ creds, build, env, container, tag, oldTag, state, url, success }) {
+function sendDeployment({ creds, build, env, stack = null, container, tag, oldTag, state, url, success }) {
   const queueKey = `${env}\u0000${container}`;
   if (!creds) {
     // Queued too, so an earlier report still in flight can't overwrite it.
@@ -632,7 +685,8 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
   }
   const sequence = nextSequence();
   const lastUpdated = new Date().toISOString();
-  const envTypes = getPublicConfig().envTypes;
+  const { envTypes } = getPublicConfig();
+  const environment = deploymentEnvironment(env, stack, envTypes);
   const label = `Deploy of ${build.project} #${build.build_number} to ${env}/${container} (${state})`;
   return enqueue(queueKey, async () => {
     let complete = false;
@@ -646,8 +700,8 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
         return null;
       }
       const payload = deploymentPayload({
-        build, env, tag, oldTag, container, state, url,
-        dockyardUrl: creds.dockyardUrl, sequence, lastUpdated, keys, envTypes,
+        build, env, environment, tag, oldTag, container, state, url,
+        dockyardUrl: creds.dockyardUrl, sequence, lastUpdated, keys,
       });
       const result = await submit(creds, "deployments", [payload]);
       logResult(label, result);
@@ -668,7 +722,8 @@ function sendDeployment({ creds, build, env, container, tag, oldTag, state, url,
 // old version may still be running. `unknown` (e.g. the command timed out and
 // may still be running) is reported as "unknown" and moves nothing.
 // Never throws.
-function reportComposeDeploy({ env, container, imageRef, oldTag, success, unknown = false }) {
+// `stack`: { id, serverId, name, publicUrl } of the compose stack deployed to.
+function reportComposeDeploy({ env, stack = null, container, imageRef, oldTag, success, unknown = false }) {
   try {
     const build = findBuildForImage(imageRef);
     if (!build) return Promise.resolve(null); // not built by Dockyard
@@ -677,12 +732,18 @@ function reportComposeDeploy({ env, container, imageRef, oldTag, success, unknow
       creds,
       build,
       env,
+      stack,
       container,
       tag: imageTag(imageRef),
       oldTag,
       state: success ? "successful" : unknown ? "unknown" : "failed",
       url: creds
-        ? `${creds.dockyardUrl}/env/${encodeURIComponent(env)}/${encodeURIComponent(container)}`
+        ? deploymentUrl({
+            stack,
+            env,
+            envUrls: getPublicConfig().envUrls,
+            fallback: `${creds.dockyardUrl}/env/${encodeURIComponent(env)}/${encodeURIComponent(container)}`,
+          })
         : "",
       success: success && !unknown,
     });
@@ -720,7 +781,11 @@ function reportCapRoverDeployRun(runId) {
       oldTag: null,
       state,
       url: creds
-        ? `${creds.dockyardUrl}/builds/${encodeURIComponent(run.project)}/${run.build_number}`
+        ? deploymentUrl({
+            env: args.env,
+            envUrls: getPublicConfig().envUrls,
+            fallback: `${creds.dockyardUrl}/builds/${encodeURIComponent(run.project)}/${run.build_number}`,
+          })
         : "",
       success,
     });
@@ -757,6 +822,8 @@ module.exports = {
   buildPayload,
   reportBuildRun,
   environmentType,
+  deploymentEnvironment,
+  cleanPublicUrl,
   envTypeGuesses,
   findBuildForImage,
   deploymentIssueKeys,

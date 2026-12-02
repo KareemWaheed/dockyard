@@ -335,6 +335,45 @@ const sent = () =>
     assert.strictEqual(lastState("dev", "caprover/web2"), undefined);
   });
 
+  await test("a non-Main stack is its own Jira environment; Main is the env itself (stable)", () => {
+    const env = (e, stack) => jira.deploymentEnvironment(e, stack, {});
+    assert.deepStrictEqual(env("box2", { id: 7, name: "Beta" }), { id: "box2/stack-7", displayName: "box2 · Beta", type: "unmapped" });
+    assert.strictEqual(env("box2", { id: 7, name: "Beta (renamed)" }).id, "box2/stack-7", "rename keeps the id");
+    assert.strictEqual(env("stage", { id: 7, name: "Beta" }).type, "staging", "type from the env key");
+    assert.deepStrictEqual(env("dev", { id: 1, name: "Main" }), { id: "dev", displayName: "dev", type: "development" });
+    assert.strictEqual(env("dev", { id: 1, name: " main " }).id, "dev");
+    assert.deepStrictEqual(env("dev", null), { id: "dev", displayName: "dev", type: "development" });
+    assert.strictEqual(env("dev", { id: 2, name: "" }).id, "dev", "an unnamed stack stays the env");
+  });
+
+  await test("deployment link: stack URL, else env URL, else the Dockyard page", async () => {
+    assert.ok(jira.saveConfig({ envUrls: { stage: "javascript:alert(1)" } }).error, "bad env URL refused");
+    assert.deepStrictEqual(jira.saveConfig({ envUrls: { stage: "https://stage.example.com/", dev: "" } }).envUrls, { stage: "https://stage.example.com" });
+    const deployUrl = async (stack) => {
+      calls = [];
+      await jira.reportComposeDeploy({ env: "stage", stack, container: `api-${Math.random()}`, imageRef: `${REG}:1.1`, oldTag: null, success: true });
+      return sent()[0].url;
+    };
+    assert.strictEqual(await deployUrl({ id: 9999, serverId: 9999, name: "Beta", publicUrl: "https://beta.example.com" }), "https://beta.example.com");
+    assert.strictEqual(await deployUrl({ id: 9999, serverId: 9999, name: "Beta", publicUrl: null }), "https://stage.example.com");
+    assert.strictEqual(await deployUrl({ id: 9999, serverId: 9999, name: "Beta", publicUrl: "https://u:p@bad.example.com" }), "https://stage.example.com", "a URL with credentials is ignored");
+    // CapRover deploys use the env URL too.
+    jira.saveConfig({ envUrls: { stage: "https://stage.example.com", dev: "https://dev.example.com" } });
+    buildNo++;
+    const capId = db.prepare(
+      "INSERT INTO build_runs (project, build_number, type, status, args_json, started_at) VALUES (?, ?, 'deploy', 'success', ?, datetime('now'))"
+    ).run(PROJECT, buildNo, JSON.stringify({ sourceBuildNumber: b1, env: "dev", app: "urlapp", image: `${REG}:1.0` })).lastInsertRowid;
+    calls = [];
+    await jira.reportCapRoverDeployRun(capId);
+    assert.strictEqual(sent()[0].url, "https://dev.example.com");
+    jira.saveConfig({ envUrls: {} });
+    assert.ok((await deployUrl(null)).startsWith("https://dock.example.com/env/stage/api-"));
+    // An env key that is also an Object.prototype name has no URL unless set.
+    calls = [];
+    await jira.reportComposeDeploy({ env: "constructor", stack: null, container: "c1", imageRef: `${REG}:1.1`, oldTag: null, success: true });
+    assert.ok(sent()[0].url.startsWith("https://dock.example.com/env/constructor/"));
+  });
+
   await test("never throws: a broken run id or missing args resolves to null", async () => {
     assert.strictEqual(await jira.reportCapRoverDeployRun(999999), null);
     assert.strictEqual(await jira.reportComposeDeploy({}), null);

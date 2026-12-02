@@ -292,3 +292,15 @@ describe('review fixes', () => {
     expect(screen.queryByRole('button', { name: 'Discard changes' })).toBeNull();
   });
 });
+
+describe('stack public URL', () => {
+  it('loads public_url into the form and sends publicUrl only when set', () => {
+    const form = serverToForm({ ...server, stacks: [{ id: 1, name: 'Beta', path: '/b.yml', public_url: 'https://beta.example.com' }, { id: 2, name: 'Main', path: '/m.yml' }] });
+    expect(form.stacks.map((s) => s.publicUrl)).toEqual(['https://beta.example.com', '']);
+    form.stacks[1].publicUrl = '  https://main.example.com ';
+    form.stacks[0].publicUrl = '';
+    const body = formToBody(form);
+    expect(body.stacks[0]).not.toHaveProperty('publicUrl');
+    expect(body.stacks[1].publicUrl).toBe('https://main.example.com');
+  });
+});

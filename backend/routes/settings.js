@@ -115,11 +115,20 @@ function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {})
   const known = new Set(knownIds.map(Number));
   const deleted = new Set(deletedIds.map(Number));
   const update = db.prepare(
-    "UPDATE compose_stacks SET name = ?, path = ?, version_info_json = ?, hidden = ?, position = ? WHERE id = ?",
+    "UPDATE compose_stacks SET name = ?, path = ?, version_info_json = ?, hidden = ?, position = ?, public_url = ? WHERE id = ?",
   );
   const insert = db.prepare(
-    "INSERT INTO compose_stacks (server_id, name, path, version_info_json, hidden, position, auto) VALUES (?, ?, ?, ?, ?, ?, 0)",
+    "INSERT INTO compose_stacks (server_id, name, path, version_info_json, hidden, position, public_url, auto) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
   );
+  // Optional public address (linked from Jira deployments): http(s), no credentials.
+  const { cleanPublicUrl } = require("../services/jira");
+  const publicUrlOf = (stack) => {
+    const raw = String(stack.publicUrl ?? "").trim();
+    if (!raw) return null;
+    const url = cleanPublicUrl(raw);
+    if (!url) throw new StackConflict(`Public URL of stack ${stack.name || stack.path} must be an http(s) URL without a username or password`);
+    return url;
+  };
   const remove = db.prepare("DELETE FROM compose_stacks WHERE id = ?");
   const hide = db.prepare("UPDATE compose_stacks SET hidden = 1 WHERE id = ?");
   const manualKey = (p) => path.normalize(String(p || "").trim());
@@ -161,10 +170,10 @@ function upsertStacks(serverId, stacks, { knownIds = [], deletedIds = [] } = {})
       if (row) {
         const rowPath = row.auto ? row.path : stack.path;
         claim(row.auto ? rowKey(row) : manualKey(rowPath), stack.name);
-        update.run(stack.name || row.name, rowPath, viJson, hidden, i, row.id);
+        update.run(stack.name || row.name, rowPath, viJson, hidden, i, publicUrlOf(stack), row.id);
       } else {
         claim(manualKey(stack.path), stack.name);
-        insert.run(serverId, stack.name, stack.path, viJson, hidden, i);
+        insert.run(serverId, stack.name, stack.path, viJson, hidden, i, publicUrlOf(stack));
       }
     });
     for (const r of existing) {
