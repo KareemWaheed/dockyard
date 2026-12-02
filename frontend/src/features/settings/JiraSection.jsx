@@ -143,8 +143,8 @@ export default function JiraSection() {
               <h3 className="mb-1 text-sm font-semibold">Environment URLs</h3>
               <p className="mb-3 text-xs text-muted-foreground">Where each environment's deployments link in Jira. A stack's own Public URL (Settings → Servers) wins; leave blank to link to Dockyard.</p>
               <ul className="grid gap-3 sm:grid-cols-2">
-                {/* Current envs plus any with a saved URL (e.g. a deleted env), so every stored URL can be cleared. */}
-                {[...new Set([...Object.keys(draft.envTypeGuesses), ...Object.keys(draft.envUrls)])].sort().map((env) => (
+                {/* Current envs plus any with a *saved* URL (e.g. a deleted env), so every stored URL can be cleared; from the saved settings, so a row does not vanish while its text is cleared. */}
+                {[...new Set([...Object.keys(draft.envTypeGuesses), ...Object.keys(q.data?.envUrls || {})])].sort().map((env) => (
                   <li key={env}>
                     <Field label={`URL for ${env}`} htmlFor={`jira-url-${env}`}>
                       <Input
