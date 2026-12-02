@@ -89,6 +89,15 @@ server.listen(0, async () => {
     assert.strictEqual(r.status, 400);
     assert.match((await r.json()).error, /Public URL/);
 
+    // Restoring a backup validates stack URLs: a credentialed one is dropped.
+    const { exportConfig, importConfig } = require("../services/backup");
+    const dump = exportConfig(db);
+    const crafted = JSON.parse(JSON.stringify(dump));
+    crafted.servers.find((x) => x.env_key === "box").stacks[0].public_url = "https://user:pass@evil.example.com";
+    importConfig(db, crafted);
+    const restored = db.prepare("SELECT public_url FROM compose_stacks WHERE public_url IS NOT NULL").all();
+    assert.ok(!restored.some((x) => /evil/.test(x.public_url)), "credentialed URL dropped on restore");
+
     console.log("jira settings routes: all tests passed");
     server.close();
     db.close();

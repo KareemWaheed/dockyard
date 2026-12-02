@@ -357,6 +357,15 @@ const sent = () =>
     assert.strictEqual(await deployUrl({ id: 9999, serverId: 9999, name: "Beta", publicUrl: "https://beta.example.com" }), "https://beta.example.com");
     assert.strictEqual(await deployUrl({ id: 9999, serverId: 9999, name: "Beta", publicUrl: null }), "https://stage.example.com");
     assert.strictEqual(await deployUrl({ id: 9999, serverId: 9999, name: "Beta", publicUrl: "https://u:p@bad.example.com" }), "https://stage.example.com", "a URL with credentials is ignored");
+    // CapRover deploys use the env URL too.
+    jira.saveConfig({ envUrls: { stage: "https://stage.example.com", dev: "https://dev.example.com" } });
+    buildNo++;
+    const capId = db.prepare(
+      "INSERT INTO build_runs (project, build_number, type, status, args_json, started_at) VALUES (?, ?, 'deploy', 'success', ?, datetime('now'))"
+    ).run(PROJECT, buildNo, JSON.stringify({ sourceBuildNumber: b1, env: "dev", app: "urlapp", image: `${REG}:1.0` })).lastInsertRowid;
+    calls = [];
+    await jira.reportCapRoverDeployRun(capId);
+    assert.strictEqual(sent()[0].url, "https://dev.example.com");
     jira.saveConfig({ envUrls: {} });
     assert.ok((await deployUrl(null)).startsWith("https://dock.example.com/env/stage/api-"));
     // An env key that is also an Object.prototype name has no URL unless set.

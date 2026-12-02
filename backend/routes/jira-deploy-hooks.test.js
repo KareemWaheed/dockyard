@@ -68,7 +68,12 @@ const base = { stackPath: '/srv/app/docker-compose.yml', serviceName: 'web', sta
 let lastStack;
 const popReport = () => {
   const r = reports.pop();
-  if (r) { lastStack = r.stack; delete r.stack; }
+  if (r) {
+    // Every report carries the targeted stack.
+    assert.deepStrictEqual(r.stack, { id: 1, serverId: 1, name: 'App', publicUrl: null }, 'stack passed along');
+    lastStack = r.stack;
+    delete r.stack;
+  }
   return r;
 };
 const settle = () => new Promise((r) => setTimeout(r, 50));

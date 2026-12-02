@@ -60,7 +60,7 @@ export function enableError(d) {
   const url = d.dockyardUrl.trim();
   if (site && !/^[a-z0-9][a-z0-9-]*\.atlassian\.net$/.test(site)) return 'Jira site must look like your-site.atlassian.net';
   if (url && !isDockyardUrl(url)) return 'Dockyard URL must be an http(s) URL without a username or password';
-  const badEnv = Object.entries(d.envUrls || {}).find(([, v]) => v.trim() && !isDockyardUrl(v.trim()));
+  const badEnv = Object.entries(d.envUrls || {}).find(([, v]) => v.trim() && (v.trim().length > 2000 || !isDockyardUrl(v.trim())));
   if (badEnv) return `URL for ${badEnv[0]} must be an http(s) URL without a username or password`;
   if (!d.enabled) return '';
   const missing = [
@@ -138,7 +138,7 @@ export default function JiraSection() {
               )}
             </div>
           </Card>
-          {Object.keys(draft.envTypeGuesses).length > 0 && (
+          {(Object.keys(draft.envTypeGuesses).length > 0 || Object.keys(q.data?.envUrls || {}).length > 0) && (
             <Card>
               <h3 className="mb-1 text-sm font-semibold">Environment URLs</h3>
               <p className="mb-3 text-xs text-muted-foreground">Where each environment's deployments link in Jira. A stack's own Public URL (Settings → Servers) wins; leave blank to link to Dockyard.</p>
