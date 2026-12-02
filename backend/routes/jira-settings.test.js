@@ -93,10 +93,15 @@ server.listen(0, async () => {
     const { exportConfig, importConfig } = require("../services/backup");
     const dump = exportConfig(db);
     const crafted = JSON.parse(JSON.stringify(dump));
-    crafted.servers.find((x) => x.env_key === "box").stacks[0].public_url = "https://user:pass@evil.example.com";
+    const target = crafted.servers.find((x) => x.env_key === "box").stacks[0];
+    target.public_url = "https://user:pass@evil.example.com";
+    const good = crafted.servers.find((x) => x.env_key === "box").stacks[1];
+    good.public_url = "https://ok.example.com/";
     importConfig(db, crafted);
-    const restored = db.prepare("SELECT public_url FROM compose_stacks WHERE public_url IS NOT NULL").all();
-    assert.ok(!restored.some((x) => /evil/.test(x.public_url)), "credentialed URL dropped on restore");
+    const restored = (name) => db.prepare("SELECT s.public_url FROM compose_stacks s JOIN servers v ON v.id = s.server_id WHERE v.env_key = 'box' AND s.name = ?").get(name);
+    assert.ok(restored(target.name), "the stack itself was restored");
+    assert.strictEqual(restored(target.name).public_url, null, "credentialed URL dropped on restore");
+    assert.strictEqual(restored(good.name).public_url, "https://ok.example.com", "a valid URL is kept (normalised)");
 
     console.log("jira settings routes: all tests passed");
     server.close();
