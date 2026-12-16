@@ -20,6 +20,12 @@ describe('computeDrift', () => {
     expect(d).toEqual({ prod: { upstreamEnv: 'dev', upstreamTag: '3' } });
   });
 
+  it('does not show stale targets as drift or promote through them', () => {
+    const stale = { ...present('2'), stale: true };
+    const values = row({ dev: present('3'), test: stale, stage: present('1'), prod: present('0') });
+    expect(computeDrift(values, ORDER)).toEqual({ prod: { upstreamEnv: 'stage', upstreamTag: '1' } });
+  });
+
   it('ignores non-present cells themselves', () => {
     expect(computeDrift(row({ dev: present('3'), test: { kind: 'absent' } }), ORDER)).toEqual({});
   });

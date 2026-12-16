@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Info, Loader2 } from 'lucide-react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -7,7 +7,6 @@ import { StatusBadge, Tag } from '@/components/status';
 import { usePendingAction } from '@/lib/queries';
 import { describeState } from '@/lib/containers';
 import { describeAction } from '@/features/container/actions';
-import { computeDrift } from '@/features/overview/drift';
 import { EnvFixActions } from '@/features/overview/EnvFixActions';
 import { setFocusedCell } from '@/features/overview/focusStore';
 import { cn } from '@/lib/utils';
@@ -86,8 +85,6 @@ function CellBody({ env, cell, drift, onPromote }) {
 export function OverviewMatrix({ envs, rows, onOpen }) {
   const { density } = useTheme();
   const envOrder = envs.map((e) => e.env);
-  const orderKey = envOrder.join('|');
-  const drifts = useMemo(() => rows.map((row) => computeDrift(row, envOrder)), [rows, orderKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const [focus, setFocus] = useState({ r: 0, c: 0 });
   const cellRefs = useRef(new Map());
 
@@ -115,7 +112,7 @@ export function OverviewMatrix({ envs, rows, onOpen }) {
 
   const promote = (r, c) => {
     const cell = cellAt(r, c);
-    const drift = drifts[r]?.[envOrder[c]];
+    const drift = rows[r]?.drift[envOrder[c]];
     if (cell?.kind === 'present' && drift && !cell.stale) onOpen(envOrder[c], cell.container.name, 'deploy', { prefillTag: drift.upstreamTag });
   };
 
@@ -161,7 +158,7 @@ export function OverviewMatrix({ envs, rows, onOpen }) {
             </th>
             {envOrder.map((env, c) => {
               const cell = row.cells[env];
-              const drift = drifts[r]?.[env];
+              const drift = row.drift[env];
               const isFocus = focus.r === r && focus.c === c;
               return (
                 <td

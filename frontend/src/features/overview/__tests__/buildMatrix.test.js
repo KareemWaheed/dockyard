@@ -35,6 +35,14 @@ describe('buildMatrix', () => {
     expect(web.cells.prod).toEqual({ kind: 'unknown' });
   });
 
+  it('does not claim missing services are absent when a stack could not be read', () => {
+    const broken = env('stage', [[]]);
+    broken.data.stacks[0].error = 'unavailable';
+    const matrix = buildMatrix([env('dev', [[c('web', '1')]]), broken]);
+    expect(matrix.envs[1].state).toBe('partial');
+    expect(matrix.rows[0].cells.stage.kind).toBe('unknown');
+  });
+
   it('uses the first stack for a service present in several stacks and counts the rest', () => {
     const m = buildMatrix([env('dev', [[c('web', '1', { suffix: 'a' })], [c('web', '9', { suffix: 'b' })]])]);
     expect(m.rows[0].cells.dev).toMatchObject({ tag: '1', extra: 1 });
