@@ -14,7 +14,6 @@ import { useNow } from '@/lib/useNow';
 import { cn } from '@/lib/utils';
 import { useDrawer } from '@/features/container/useDrawer';
 import { buildMatrix } from '@/features/overview/buildMatrix';
-import { computeDrift } from '@/features/overview/drift';
 import { OverviewMatrix } from '@/features/overview/OverviewMatrix';
 
 function Toggle({ id, label, checked, onChange }) {
@@ -26,6 +25,38 @@ function Toggle({ id, label, checked, onChange }) {
   );
 }
 
+// Keep the seconds ticker local: it should never re-sort services or redraw the grid.
+function RefreshButton({ oldest, fetching }) {
+  const qc = useQueryClient();
+  const now = useNow(1000);
+  const age = oldest ? Math.max(0, Math.round((now - oldest) / 1000)) : null;
+  return (
+    <Button
+      variant="outline"
+      size="sm"
+      aria-label="Refresh all environments"
+      title="Time since the oldest successful refresh"
+      onClick={() => qc.refetchQueries({ queryKey: ['containers'], type: 'active' })}
+    >
+      <RefreshCw className={cn('size-3.5', fetching && 'animate-spin')} />
+      {age === null ? '—' : `${age}s`}
+    </Button>
+  );
+}
+
+function CoverageWarning({ affected }) {
+  return (
+    <div role="status" className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3 text-[13px]">
+      <span className="font-medium">Incomplete results</span>
+      {affected.map(({ env, state }) => (
+        <Link key={env} to={`/env/${encodeURIComponent(env)}`} className="text-primary underline underline-offset-2">
+          {env.toUpperCase()} · {state === 'partial' ? 'stack errors' : state}
+        </Link>
+      ))}
+    </div>
+  );
+}
+
 export default function OverviewPage() {
   const servers = useServers();
   const results = useAllEnvs();
@@ -33,8 +64,6 @@ export default function OverviewPage() {
   const [onlyDiff, setOnlyDiff] = usePref('onlyDifferences', false);
   const [showUnmanaged, setShowUnmanaged] = usePref('showUnmanaged', false);
   const { openDrawer } = useDrawer();
-  const qc = useQueryClient();
-  const now = useNow(1000);
   const filterRef = useRef(null);
 
   useEffect(() => {
@@ -47,6 +76,18 @@ export default function OverviewPage() {
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, []);
+
+  if (servers.isError && !servers.data) {
+    return (
+      <>
+        <PageHeader title="Overview" />
+        <div role="alert" className="space-y-3 p-6 text-center">
+          <p>Couldn't load the server list.</p>
+          <Button variant="outline" disabled={servers.isFetching} onClick={() => servers.refetch()}>Retry</Button>
+        </div>
+      </>
+    );
+  }
 
   if (servers.isSuccess && servers.data.length === 0) {
     return (
@@ -79,15 +120,19 @@ export default function OverviewPage() {
   }
 
   const matrix = buildMatrix(results, { showUnmanaged });
-  const envOrder = matrix.envs.map((e) => e.env);
+  const affected = matrix.envs.filter(({ state }) => !['ok', 'loading'].includes(state));
   const needle = filter.trim().toLowerCase();
   const rows = matrix.rows
     .filter((r) => r.service.toLowerCase().includes(needle))
-    .filter((r) => !onlyDiff || Object.keys(computeDrift(r, envOrder)).length > 0);
+    .filter((r) => !onlyDiff || Object.keys(r.drift).length > 0);
   const updated = results.map((r) => r.dataUpdatedAt).filter(Boolean);
-  const ageSecs = updated.length ? Math.max(0, Math.round((now - Math.min(...updated)) / 1000)) : null;
+  const oldest = updated.length ? Math.min(...updated) : null;
   const fetching = results.some((r) => r.isFetching);
-  const loadingFirst = matrix.rows.length === 0 && results.some((r) => r.isLoading);
+  const loadingFirst = servers.isLoading || (!matrix.rows.length && results.some((r) => r.isLoading));
+  const complete = !servers.isError && !affected.length;
+  let emptyMessage = showUnmanaged ? 'No services found.' : 'No managed services found.';
+  if (needle || onlyDiff) emptyMessage = 'No services match.';
+  if (!complete) emptyMessage = 'No matching services in the available data.';
 
   return (
     <>
@@ -103,19 +148,23 @@ export default function OverviewPage() {
         />
         <Toggle id="only-diff" label="Only differences" checked={onlyDiff} onChange={setOnlyDiff} />
         <Toggle id="show-unmanaged" label="Show unmanaged" checked={showUnmanaged} onChange={setShowUnmanaged} />
-        <Button variant="outline" size="sm" onClick={() => qc.refetchQueries({ queryKey: ['containers'] })} aria-label="Refresh all environments">
-          <RefreshCw className={cn('size-3.5', fetching && 'animate-spin')} />
-          {ageSecs === null ? '—' : `${ageSecs}s`}
-        </Button>
+        <RefreshButton oldest={oldest} fetching={fetching} />
       </PageHeader>
       <div className="p-6">
+        {servers.isError && (
+          <div role="alert" className="mb-3 flex items-center gap-3">
+            Server list is out of date.
+            <Button size="sm" variant="outline" disabled={servers.isFetching} onClick={() => servers.refetch()}>Retry</Button>
+          </div>
+        )}
+        {affected.length > 0 && <CoverageWarning affected={affected} />}
         <div className="overflow-x-auto rounded-xl border bg-card">
           {loadingFirst ? (
             <div className="space-y-2 p-4">
               {[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-7 w-full" />)}
             </div>
           ) : rows.length === 0 ? (
-            <p className="p-6 text-center text-muted-foreground">{needle || onlyDiff ? 'No services match.' : 'No managed services found.'}</p>
+            <p className="p-6 text-center text-muted-foreground">{emptyMessage}</p>
           ) : (
             <OverviewMatrix envs={matrix.envs} rows={rows} onOpen={openDrawer} />
           )}

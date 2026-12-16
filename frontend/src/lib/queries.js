@@ -1,4 +1,4 @@
-import { keepPreviousData, useMutation, useMutationState, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useMutationState, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { containerAction, fetchContainers, fetchSettingsServers } from '@/lib/api';
 
 export const ENV_POLL_MS = 30000;
@@ -39,6 +39,7 @@ export function useEnvKeys({ includeDisabled = false } = {}) {
   return (data || []).filter((s) => includeDisabled || isServerEnabled(s)).map((s) => s.env_key);
 }
 
+// Same-key refetches retain their snapshot. Never reuse another environment's rows.
 export function envQueryOptions(env) {
   return {
     queryKey: qk.containers(env),
@@ -47,7 +48,6 @@ export function envQueryOptions(env) {
     refetchInterval: ENV_POLL_MS,
     refetchIntervalInBackground: false,
     retry: retryOnce,
-    placeholderData: keepPreviousData,
   };
 }
 
@@ -73,9 +73,14 @@ export function useAllEnvs() {
   });
 }
 
+export function refreshActionQueries(client, env) {
+  client.invalidateQueries({ queryKey: qk.containers(env) });
+  client.invalidateQueries({ queryKey: ['history'] });
+}
+
 // One hook instance can act on many containers of an env (the bulk bar does).
 // variables: { container, action (logical name), endpoint, body }
-export function useContainerAction(env) {
+export function useContainerAction(env, { refreshOnSettled = true } = {}) {
   const qc = useQueryClient();
   return useMutation({
     mutationKey: [ACTION_KEY, env],
@@ -88,8 +93,7 @@ export function useContainerAction(env) {
         ...body,
       }),
     onSettled: () => {
-      qc.invalidateQueries({ queryKey: qk.containers(env) });
-      qc.invalidateQueries({ queryKey: ['history'] });
+      if (refreshOnSettled) refreshActionQueries(qc, env);
     },
   });
 }
