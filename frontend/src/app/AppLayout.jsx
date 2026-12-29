@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Outlet } from 'react-router';
 import { ArrowDown, Loader2, Menu } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
@@ -95,7 +95,9 @@ export default function AppLayout() {
               </div>
             )}
             <main ref={mainRef} className="min-h-0 flex-1 overflow-auto overscroll-y-contain">
-              <Outlet />
+              <Suspense fallback={<p role="status" className="p-6">Loading page…</p>}>
+                <Outlet />
+              </Suspense>
             </main>
           </div>
         </div>

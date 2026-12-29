@@ -1,29 +1,20 @@
+import { lazy, Suspense } from 'react';
 import { NavLink, Navigate, useParams } from 'react-router';
 import { Bell, Cloud, Database, GitBranch, Hammer, HardDriveDownload, Server, Shield, Ship, Ticket } from 'lucide-react';
 import { PageHeader } from '@/app/PageHeader';
 import { cn } from '@/lib/utils';
-import ServersSection from '@/features/settings/ServersSection';
-import NotificationsSection from '@/features/settings/NotificationsSection';
-import BuildProjectsSection from '@/features/settings/BuildProjectsSection';
-import FlywaySection from '@/features/settings/FlywaySection';
-import CapRoverSection from '@/features/settings/CapRoverSection';
-import GitLabSection from '@/features/settings/GitLabSection';
-import JiraSection from '@/features/settings/JiraSection';
-import AwsSection from '@/features/settings/AwsSection';
-import VpnSection from '@/features/settings/VpnSection';
-import BackupSection from '@/features/settings/BackupSection';
 
 export const SECTIONS = [
-  { id: 'servers', label: 'Servers', icon: Server, Component: ServersSection },
-  { id: 'notifications', label: 'Notifications', icon: Bell, Component: NotificationsSection },
-  { id: 'build-projects', label: 'Build projects', icon: Hammer, Component: BuildProjectsSection },
-  { id: 'flyway', label: 'Flyway', icon: Database, Component: FlywaySection },
-  { id: 'caprover', label: 'CapRover', icon: Ship, Component: CapRoverSection },
-  { id: 'gitlab', label: 'GitLab', icon: GitBranch, Component: GitLabSection },
-  { id: 'jira', label: 'Jira', icon: Ticket, Component: JiraSection },
-  { id: 'aws', label: 'AWS', icon: Cloud, Component: AwsSection },
-  { id: 'vpn', label: 'FortiVPN', icon: Shield, Component: VpnSection },
-  { id: 'backup', label: 'Backup & restore', icon: HardDriveDownload, Component: BackupSection },
+  { id: 'servers', label: 'Servers', icon: Server, Component: lazy(() => import('@/features/settings/ServersSection')) },
+  { id: 'notifications', label: 'Notifications', icon: Bell, Component: lazy(() => import('@/features/settings/NotificationsSection')) },
+  { id: 'build-projects', label: 'Build projects', icon: Hammer, Component: lazy(() => import('@/features/settings/BuildProjectsSection')) },
+  { id: 'flyway', label: 'Flyway', icon: Database, Component: lazy(() => import('@/features/settings/FlywaySection')) },
+  { id: 'caprover', label: 'CapRover', icon: Ship, Component: lazy(() => import('@/features/settings/CapRoverSection')) },
+  { id: 'gitlab', label: 'GitLab', icon: GitBranch, Component: lazy(() => import('@/features/settings/GitLabSection')) },
+  { id: 'jira', label: 'Jira', icon: Ticket, Component: lazy(() => import('@/features/settings/JiraSection')) },
+  { id: 'aws', label: 'AWS', icon: Cloud, Component: lazy(() => import('@/features/settings/AwsSection')) },
+  { id: 'vpn', label: 'FortiVPN', icon: Shield, Component: lazy(() => import('@/features/settings/VpnSection')) },
+  { id: 'backup', label: 'Backup & restore', icon: HardDriveDownload, Component: lazy(() => import('@/features/settings/BackupSection')) },
 ];
 
 const linkClass = ({ isActive }) =>
@@ -57,7 +48,9 @@ export default function SettingsPage() {
         </nav>
         <section aria-label={current.label} className="min-w-0 flex-1 px-4 pt-4 lg:px-6 lg:pt-6">
           <div className="mx-auto max-w-4xl pb-6">
-            <Component key={current.id} />
+            <Suspense fallback={<p role="status">Loading {current.label}…</p>}>
+              <Component key={current.id} />
+            </Suspense>
           </div>
         </section>
       </div>

@@ -1,11 +1,16 @@
+import { lazy } from 'react';
 import { Link } from 'react-router';
 import AppLayout from '@/app/AppLayout';
 import OverviewPage from '@/features/overview/OverviewPage';
 import EnvPage from '@/features/env/EnvPage';
-import BuildsPage, { BuildsIndex } from '@/features/builds/BuildsPage';
-import MigrationsPage from '@/features/migrations/MigrationsPage';
-import HistoryPage from '@/features/history/HistoryPage';
 import SettingsPage from '@/features/settings/SettingsPage';
+
+// Keep the overview and environment views eager, defer secondary workflows.
+const loadBuilds = () => import('@/features/builds/BuildsPage');
+const BuildsPage = lazy(loadBuilds);
+const BuildsIndex = lazy(async () => ({ default: (await loadBuilds()).BuildsIndex }));
+const MigrationsPage = lazy(() => import('@/features/migrations/MigrationsPage'));
+const HistoryPage = lazy(() => import('@/features/history/HistoryPage'));
 
 function NotFound() {
   return (

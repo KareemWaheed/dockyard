@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { screen, within, waitFor } from '@testing-library/react';
+import { act, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import * as matrix from '@/features/overview/buildMatrix';
 import * as api from '@/lib/api';
 import { renderApp } from '@/test/renderApp';
 
@@ -68,6 +69,52 @@ describe('Overview', () => {
     await user.keyboard('{Enter}');
     expect(await screen.findByText("Can't reach prod")).toBeInTheDocument();
     expect(router.state.location.search).not.toMatch(/open=/);
+  });
+
+  it('offers a retry for a failed server list rather than reporting an empty fleet', async () => {
+    api.fetchSettingsServers.mockRejectedValue(new Error('unavailable'));
+    renderApp('/');
+    expect(await screen.findByText("Couldn't load the server list.")).toBeInTheDocument();
+    expect(screen.queryByText('No managed services found.')).toBeNull();
+    api.fetchSettingsServers.mockResolvedValue([]);
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('No servers yet')).toBeInTheDocument();
+  });
+
+  it('keeps recovery links visible when no rows are available', async () => {
+    api.fetchContainers.mockRejectedValue(new Error('unavailable'));
+    renderApp('/');
+    expect(await screen.findByRole('link', { name: 'STAGE · unreachable' })).toHaveAttribute('href', '/env/stage');
+    expect(screen.queryByText('No managed services found.')).toBeNull();
+  });
+
+  it('manual refresh skips inactive cached environments', async () => {
+    const { queryClient } = renderApp('/');
+    await cell('frontend', 'stage');
+    const inactive = vi.fn().mockResolvedValue(envData([]));
+    await queryClient.fetchQuery({ queryKey: ['containers', 'archived'], queryFn: inactive });
+    api.fetchContainers.mockClear();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Refresh all environments' }));
+    expect(api.fetchContainers).toHaveBeenCalledWith('stage');
+    expect(inactive).toHaveBeenCalledTimes(1);
+  });
+
+  it('updates the clock without rebuilding the matrix', async () => {
+    const build = vi.spyOn(matrix, 'buildMatrix');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    try {
+      renderApp('/');
+      await screen.findByRole('columnheader', { name: /prod.*unreachable/i });
+      const button = screen.getByRole('button', { name: 'Refresh all environments' });
+      expect(button).toHaveTextContent('0s');
+      build.mockClear();
+      act(() => vi.advanceTimersByTime(3000));
+      expect(button).toHaveTextContent('3s');
+      expect(build).not.toHaveBeenCalled();
+    } finally {
+      build.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('shows the setup card when no servers are configured', async () => {

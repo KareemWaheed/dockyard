@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import * as api from '@/lib/api';
-import { useEnvKeys, useAllEnvs, useContainerAction, usePendingAction, qk } from '@/lib/queries';
+import { useEnvKeys, useAllEnvs, useEnvContainers, useContainerAction, usePendingAction, qk } from '@/lib/queries';
 
 vi.mock('@/lib/api');
 
@@ -18,6 +18,19 @@ describe('queries', () => {
     api.fetchSettingsServers.mockResolvedValue([{ env_key: 'dev' }, { env_key: 'prod' }]);
     const { result } = renderHook(() => useEnvKeys(), { wrapper: wrapperWith(newClient()) });
     await waitFor(() => expect(result.current).toEqual(['dev', 'prod']));
+  });
+
+  it('never exposes a previous environment as an uncached target loads', async () => {
+    const client = newClient();
+    client.setQueryData(qk.containers('dev'), { stacks: [], standalone: [] });
+    api.fetchContainers.mockImplementation(() => new Promise(() => {}));
+    const { result, rerender } = renderHook((env) => useEnvContainers(env), {
+      initialProps: 'dev', wrapper: wrapperWith(client),
+    });
+    expect(result.current.data).toBeDefined();
+    rerender('stage');
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.data).toBeUndefined();
   });
 
   it('useAllEnvs keeps last data when a refetch fails (stale)', async () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { screen, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as api from '@/lib/api';
 import { renderApp } from '@/test/renderApp';
@@ -59,6 +59,34 @@ describe('EnvPage', () => {
     await user.click(await screen.findByText('web'));
     expect(router.state.location.pathname).toBe('/env/stage/web');
     expect(router.state.location.search).toBe('?tab=deploy');
+  });
+
+  it('keeps only failed items selected without automatically retrying', async () => {
+    api.containerAction.mockResolvedValueOnce({ ok: true }).mockRejectedValueOnce(new Error('unavailable'));
+    renderApp('/env/stage');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('checkbox', { name: 'Select web' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Select worker' }));
+    await user.click(screen.getByRole('button', { name: 'Restart' }));
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Select web' })).not.toBeChecked());
+    expect(screen.getByRole('checkbox', { name: 'Select worker' })).toBeChecked();
+    expect(api.containerAction).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops old rows and selections as soon as the environment changes', async () => {
+    api.fetchSettingsServers.mockResolvedValue([{ env_key: 'stage' }, { env_key: 'dev' }]);
+    const stage = await api.fetchContainers('stage');
+    let finish;
+    const loading = new Promise((resolve) => { finish = resolve; });
+    api.fetchContainers.mockImplementation((env) => env === 'dev' ? loading : Promise.resolve(stage));
+
+    const { router } = renderApp('/env/stage');
+    await userEvent.setup().click(await screen.findByRole('checkbox', { name: 'Select web' }));
+    await act(() => router.navigate('/env/dev'));
+    expect(screen.queryByRole('checkbox', { name: 'Select web' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Bulk actions' })).toBeNull();
+    await act(async () => finish(stage));
+    expect(await screen.findByRole('checkbox', { name: 'Select web' })).not.toBeChecked();
   });
 
   it('shows the error and fix actions when the env is unreachable', async () => {

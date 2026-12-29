@@ -1,18 +1,19 @@
-// A present cell drifts when its tag differs from the nearest present cell to its
-// left: envs are ordered by promotion (Settings order), so "left" = upstream.
+// Only compare adjacent *present* services in promotion order. A stale cell
+// breaks the chain: never promote into it, from it, or past it.
 export function computeDrift(row, envOrder) {
   const drift = {};
-  envOrder.forEach((env, i) => {
+  let upstream = null;
+  for (const env of envOrder) {
     const cell = row.cells[env];
-    if (cell?.kind !== 'present') return;
-    for (let j = i - 1; j >= 0; j--) {
-      const up = row.cells[envOrder[j]];
-      if (up?.kind !== 'present') continue;
-      // Never offer to promote a tag read from an env whose data is out of date.
-      if (up.stale) return;
-      if (up.tag !== cell.tag) drift[env] = { upstreamEnv: envOrder[j], upstreamTag: up.tag };
-      return;
+    if (cell?.kind !== 'present') continue;
+    if (cell.stale) {
+      upstream = null;
+      continue;
     }
-  });
+    if (upstream && upstream.tag !== cell.tag) {
+      drift[env] = { upstreamEnv: upstream.env, upstreamTag: upstream.tag };
+    }
+    upstream = { env, tag: cell.tag };
+  }
   return drift;
 }

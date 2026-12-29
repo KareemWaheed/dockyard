@@ -1,8 +1,10 @@
+import { computeDrift } from '@/features/overview/drift';
 import { imageTag } from '@/lib/image';
 
 function envState(r) {
   if (r.isError) return r.data ? 'stale' : 'unreachable';
   if (!r.data) return 'loading';
+  if (r.data.stacks?.some((stack) => stack.error)) return 'partial';
   return 'ok';
 }
 
@@ -30,15 +32,17 @@ export function buildMatrix(envResults, { showUnmanaged = false } = {}) {
     }
   });
 
+  const envOrder = envs.map(({ env }) => env);
   const rows = [...byService.entries()]
     .filter(([, e]) => showUnmanaged || e.managed)
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([service, e]) => {
       const cells = {};
       envs.forEach(({ env, state }) => {
-        cells[env] = e.cells[env] ?? (state === 'ok' || state === 'stale' ? { kind: 'absent' } : { kind: 'unknown' });
+        cells[env] = e.cells[env] ?? (state === 'ok' ? { kind: 'absent' } : { kind: 'unknown' });
       });
-      return { service, managed: e.managed, cells };
+      const drift = computeDrift({ cells }, envOrder);
+      return { service, managed: e.managed, cells, drift };
     });
 
   return { envs, rows };

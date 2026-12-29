@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useParams } from 'react-router';
 import { Plus } from 'lucide-react';
 import { PageHeader } from '@/app/PageHeader';
@@ -18,6 +18,11 @@ import { useSetServerEnabled } from '@/features/settings/useSetServerEnabled';
 
 export default function EnvPage() {
   const { env } = useParams();
+  // Scope dialog drafts, bulk selections and late callbacks to their original environment.
+  return <Environment key={env} env={env} />;
+}
+
+function Environment({ env }) {
   const { data: servers } = useServers();
   const server = servers?.find((s) => s.env_key === env);
   const disabled = !!server && !isServerEnabled(server);
@@ -33,11 +38,20 @@ export default function EnvPage() {
   // (detected stacks come and go), so a position in it could point at another stack.
   const [addTo, setAddTo] = useState(null);
   const addStack = q.data?.stacks?.find((s) => s.id === addTo) ?? null;
-  useEffect(() => setSelected(new Set()), [env]);
-  const toggleSelect = (name) => setSelected((s) => { const n = new Set(s); n.has(name) ? n.delete(name) : n.add(name); return n; });
-  const selectedContainers = flattenEnv(q.data).filter((c) => c.managed && !c.standalone && selected.has(c.name));
+  const toggleSelect = (name) => setSelected((current) => {
+    const next = new Set(current);
+    if (next.has(name)) next.delete(name);
+    else next.add(name);
+    return next;
+  });
+  const removeCompleted = (names) => setSelected((current) => {
+    const next = new Set(current);
+    for (const name of names) next.delete(name);
+    return next;
+  });
 
   const compose = flattenEnv(q.data).filter((c) => !c.standalone);
+  const selectedContainers = compose.filter((c) => c.managed && selected.has(c.name));
   const running = compose.filter((c) => c.status === 'running').length;
   const subtitle = [host, q.data && `${running} running · ${compose.length - running} stopped`, q.dataUpdatedAt && `refreshed ${formatAgo(new Date(q.dataUpdatedAt).toISOString(), now)}`]
     .filter(Boolean)
@@ -104,7 +118,14 @@ export default function EnvPage() {
           />
         )}
       </div>
-      {selectedContainers.length > 0 && <BulkBar env={env} containers={selectedContainers} onClear={() => setSelected(new Set())} />}
+      {selectedContainers.length > 0 && (
+        <BulkBar
+          env={env}
+          containers={selectedContainers}
+          onClear={() => setSelected(new Set())}
+          onCompleted={removeCompleted}
+        />
+      )}
       {addStack && (
         <AddServiceDialog
           env={env}
