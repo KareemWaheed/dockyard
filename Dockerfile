@@ -18,6 +18,10 @@ COPY backend/ .
 FROM node:20-alpine
 RUN apk add --no-cache git bash nginx aws-cli jq curl docker-cli openjdk8-jdk maven
 
+# Java 8 above stays the default. A project that needs Java 25 sets JAVA_HOME to
+# this folder in its own build script.
+COPY --from=eclipse-temurin:25-jdk-alpine-3.22 /opt/java/openjdk /opt/jdk-25
+
 WORKDIR /app
 COPY --from=backend-build /app .
 COPY --from=frontend-build /app/dist /usr/share/nginx/html
